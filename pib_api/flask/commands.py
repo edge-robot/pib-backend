@@ -69,6 +69,15 @@ CEREBRA_FULLSCREEN_PROGRAM_NUMBER = "c3r3br4-f-u-l-l-s-c-r-e-e-n-002"
 CEREBRA_FULLSCREEN_PROGRAM_NAME = "cerebra_fullscreen"
 
 
+@app.cli.command("ensure_bob")
+def ensure_bob_command() -> None:
+    """Create Bob once; prints why Bob is unavailable otherwise."""
+    from service import bob_service
+
+    bob_id, error = bob_service.ensure_bob()
+    click.echo(bob_id or f"Bob unavailable: {error}")
+
+
 @app.cli.command("seed_db")
 def seed_db() -> None:
     if not _is_empty_db():

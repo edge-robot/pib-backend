@@ -8,6 +8,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from queue import Empty, Queue
 from typing import Any, Optional
 
+from pib_hermes_config.build_assistant import is_bob
 from pib_hermes_config.local_model import iter_reply
 from pib_hermes_config.channel import direct_system_prompt
 from pib_hermes_config.turn_taking import next_speech_delta, speech_result_tail
@@ -724,6 +725,22 @@ class ChatHermesMixin:
             ),
         )
 
+    def _finish_build_assistant_turn(self, goal_handle, chat_id: str, content: str):
+        """Store and return the reply the API rendered for Bob. No model, no tool."""
+        if goal_handle.is_cancel_requested:
+            self._finish_cancelled_turn(chat_id, goal_handle)
+            return _chat().Chat.Result()
+        reply = _chat().voice_assistant_client.build_assistant_turn(chat_id, content)
+        reply = reply or "Bob ist gerade nicht verfügbar."
+        self.create_chat_message(chat_id, reply, False, False, True)
+        if self._turn_trace_turn_id:
+            self._emit_turn_state(self._turn_trace_turn_id, STATE_COMPLETED, chat_id)
+        goal_handle.succeed()
+        result = _chat().Chat.Result()
+        result.text = reply
+        result.text_type = _chat().Chat.Goal.TEXT_TYPE_SENTENCE
+        return result
+
     def _execute_chat_turn(self, goal_handle: ServerGoalHandle):
         t0 = _chat().time.monotonic()
         self._ensure_turn_trace_anchor(t0)
@@ -749,10 +766,6 @@ class ChatHermesMixin:
         # assistant chunks start creating and updating their own message.
         self.create_chat_message(chat_id, content, True, False, True)
 
-        # Turn toward the detected speaker before any answer, including the
-        # degraded-mode sentence. The stored user line stays the words they said.
-        plan = self._attention_plan()
-
         # Get personality (also sets how much history to include)
         with self.voice_assistant_client_lock:
             successful, personality = (
@@ -769,6 +782,12 @@ class ChatHermesMixin:
                 self.get_logger().error(f"chat could not be resolved chat={chat_id}")
             goal_handle.abort()
             return _chat().Chat.Result()
+        # Bob leaves here, before anything that can move or call a tool.
+        if is_bob(getattr(personality, "personality_id", None)):
+            return self._finish_build_assistant_turn(goal_handle, chat_id, content)
+        # Turn toward the detected speaker before any answer, including the
+        # degraded-mode sentence. The stored user line stays the words they said.
+        plan = self._attention_plan()
         self.history_length = personality.message_history
         description = personality_system_prompt(
             soul_text=getattr(personality, "description", None),

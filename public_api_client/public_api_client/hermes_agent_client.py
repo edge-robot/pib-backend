@@ -22,6 +22,7 @@ import time
 from typing import Callable, Iterator, Optional
 
 import yaml
+from pib_hermes_config.build_assistant import is_bob, log_refusal
 from pib_hermes_config import (
     DEFAULT_SOUL,
     PROFILE_CONFIG_VERSION,
@@ -1445,6 +1446,9 @@ def stream_turn(
     raises so the voice node can retry through the established non-streaming
     path, including its subprocess fallback.
     """
+    if is_bob(personality_id):
+        log_refusal("agent_client", "toolfree_personality")
+        raise RuntimeError("Hermes agent turns are not available for Bob")
     provider_key_for_turn()
     try:
         import requests
@@ -1615,6 +1619,9 @@ def run_turn(
     The warm daemon is preferred. When it is unreachable, the oneshot
     subprocess receives the store key in its own environment.
     """
+    if is_bob(personality_id):
+        log_refusal("agent_client", "toolfree_personality")
+        raise RuntimeError("Hermes agent turns are not available for Bob")
     t0 = time.monotonic()
     logging.info(
         "[PERF_TRACE] HERMES_CLIENT_START chat=%s elapsed_ms=0.00",

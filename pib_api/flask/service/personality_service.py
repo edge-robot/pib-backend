@@ -19,6 +19,7 @@ from pib_hermes_config import (
     build_default_soul_text,
     strip_mcp_tools_soul_section,
 )
+from pib_hermes_config.build_assistant import is_bob, log_refusal
 from pib_hermes_config.channel import (
     CHANNEL_DIRECT,
     CHANNEL_SMART,
@@ -658,7 +659,40 @@ def _model_provisioning_fields(personality: Personality) -> dict:
     return fields
 
 
-def create_personality(personality_dto: Any) -> Personality:
+class ProtectedPersonalityError(Exception):
+    """Bob's protected values are fixed (ADR D10)."""
+
+
+def _reject_bob_change(personality_id: str, operation: str) -> None:
+    if is_bob(personality_id):
+        log_refusal(operation, "protected_personality")
+        raise ProtectedPersonalityError("Bob the Builder cannot be changed.")
+
+
+def provision_personality(personality: Personality) -> None:
+    """(Re)write the Hermes profile of a stored personality; records the outcome."""
+    try:
+        _provision_profile(
+            personality.personality_id,
+            personality_name=personality.name,
+            reasoning_effort=personality.reasoning_effort,
+            tool_calling=bool(personality.tool_calling),
+            **_model_provisioning_fields(personality),
+        )
+        personality.profile_provisioned = True
+    except Exception as exc:
+        personality.profile_provisioned = False
+        logging.error(
+            "Hermes profile of %s was not provisioned: %s",
+            personality.personality_id,
+            exc,
+        )
+
+
+def create_personality(
+    personality_dto: Any, *, personality_id: Optional[str] = None
+) -> Personality:
+    """Create one personality; ``personality_id`` is for reserved ids only."""
     _reject_actuation_request(personality_dto)
     # Only the name is required. The rest is defaulted here and edited later.
     personality = Personality(
@@ -672,6 +706,8 @@ def create_personality(personality_dto: Any) -> Personality:
         voice_mode=VOICE_MODE_LIVE,
         live_idle_timeout=DEFAULT_LIVE_IDLE_TIMEOUT_SECONDS,
     )
+    if personality_id is not None:
+        personality.personality_id = personality_id
     _apply_live_chat_settings(personality, personality_dto, creating=True)
     _apply_thinking_filler(personality, personality_dto)
     _apply_wake_word_settings(personality, personality_dto, creating=True)
@@ -718,6 +754,7 @@ def create_personality(personality_dto: Any) -> Personality:
 
 
 def update_personality(personality_id: str, personality_dto: Any) -> Personality:
+    _reject_bob_change(personality_id, "update_personality")
     _reject_actuation_request(personality_dto)
     personality = get_personality(personality_id)
     before_selection = _dispatch_selection(personality)
@@ -791,6 +828,7 @@ def update_personality(personality_id: str, personality_dto: Any) -> Personality
 
 def append_soul_lesson(personality_id: str, lesson: str) -> Personality:
     """Append one durable lesson without replacing any existing SOUL text."""
+    _reject_bob_change(personality_id, "append_soul")
     personality = get_personality(personality_id)
     existing = personality.description or ""
     separator = "" if not existing or existing.endswith("\n") else "\n"
@@ -801,5 +839,6 @@ def append_soul_lesson(personality_id: str, lesson: str) -> Personality:
 
 
 def delete_personality(personality_id: str) -> None:
+    _reject_bob_change(personality_id, "delete_personality")
     db.session.delete(get_personality(personality_id))
     db.session.flush()

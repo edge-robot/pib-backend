@@ -139,6 +139,25 @@ def get_default_provider() -> Tuple[bool, AssistantModel]:
     return True, AssistantModel(provider_dto)
 
 
+BUILD_TURN_URL = URL_PREFIX + "/build-assistant/turn"
+
+
+def build_assistant_turn(chat_id: str, text: str) -> Optional[str]:
+    """Bob's server-side reply to one message, or None when it is unavailable."""
+    request = Request(
+        BUILD_TURN_URL,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        data=json.dumps({"chatId": chat_id, "text": text}).encode("utf-8"),
+    )
+    try:
+        with urlopen(request, timeout=180) as response:
+            reply = json.loads(response.read().decode("utf-8")).get("reply")
+    except Exception:  # noqa: BLE001 - the chat shows "unavailable"
+        return None
+    return reply if isinstance(reply, str) and reply else None
+
+
 def get_personality(personality_id: str) -> Tuple[bool, Personality]:
     request = Request(PERSONALITY_URL % personality_id, method="GET")
     successful, personality_dto = send_request(request)
