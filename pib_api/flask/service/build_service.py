@@ -157,7 +157,7 @@ class BuildService:
     def _card(snapshot, index: int, date: Optional[str] = None) -> dict:
         card = dict(snapshot.entries[snapshot.steps[index]])
         card["number"] = index + 1
-        card["confirmedOn"] = date
+        card["date"] = date
         return card
 
 

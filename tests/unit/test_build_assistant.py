@@ -182,7 +182,7 @@ def test_empty_start_three_steps_and_end(client):
         response = confirm(client, expected, step)
         assert response.status_code == 200
         assert response.get_json()["last"]["id"] == step
-        assert response.get_json()["last"]["confirmedOn"]
+        assert response.get_json()["last"]["date"]
     assert state(client)["next"] is None
     assert confirm(client, "s3", "s3").status_code == 409
     # Restarting never resets.
