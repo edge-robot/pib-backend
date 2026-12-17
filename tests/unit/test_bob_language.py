@@ -17,6 +17,7 @@ from app.app import db
 from model.build_progress_model import BuildProgress
 from model.chat_message_model import ChatMessage
 from net_guard import only_loopback  # noqa: F401  (autouse guard)
+from pib_hermes_config import bob_reply_language as bob_language_rules
 from service import bob_language, bob_service, build_chat_service, build_service
 from service.bob_language import (
     RenderError,
@@ -618,12 +619,85 @@ def test_only_bobs_modules_import_the_language_helpers():
     import pathlib
 
     root = pathlib.Path(__file__).resolve().parents[2]
-    allowed = {"pib_api/flask/service/build_chat_service.py"}
+    # Bob's Flask reply service and the Bob branch of the chat node (his failure
+    # lines, ADR D17). The node's Eva branch is proved separately in
+    # test_bob_local_turn: helpers patched to fail never fire for an Eva turn.
+    allowed = {
+        "pib_api/flask/service/bob_language.py",
+        "pib_api/flask/service/build_chat_service.py",
+        "ros_packages/voice_assistant/voice_assistant/chat_hermes_mixin.py",
+    }
     users = set()
     for path in root.rglob("*.py"):
         relative = path.relative_to(root).as_posix()
         if relative.startswith("tests/") or "/." in relative or ".venv" in relative:
             continue
-        if "bob_language" in path.read_text(encoding="utf-8", errors="ignore"):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "bob_language" in text or "bob_reply_language" in text:
             users.add(relative)
     assert users == allowed, users
+
+
+# --- review-001 finding 2: history beyond the first page -------------------
+
+
+def test_history_is_paged_until_a_clear_turn_beyond_twenty_unclear_rows(app, client):
+    chat = bob_chat(client)
+    # One clear English turn, then 45 unclear ones, newest last. The current
+    # "ok" is stored too (the chat node stores the question before the turn).
+    remember(app, chat, "Where are we?", *["ok"] * 45, "ok", start=0)
+    assert "Progress:" in ask(client, chat, "ok")
+    assert state(client)["last"] is None
+
+
+def test_history_walk_is_lazy_and_ends_when_the_rows_are_exhausted(app, client):
+    from controller import build_assistant_controller as controller
+
+    chat = bob_chat(client)
+    remember(app, chat, *["ok"] * 45, start=0)
+    with app.app_context():
+        rows = list(controller._builder_history(chat))
+        assert len(rows) == 45  # every row, however many pages
+        # A clear newest turn stops the walk after the first row.
+    remember(app, chat, "Wo stehen wir?", start=100)
+    with app.app_context():
+        walk = controller._builder_history(chat)
+        assert next(walk) == "Wo stehen wir?"
+    assert "Stand:" in ask(client, chat, "ok")  # no clear turn at all: German
+
+
+# --- review-001 finding 3: shared words are neutral ------------------------
+
+
+def test_no_word_counts_for_both_languages_and_an_is_neutral():
+    assert not (bob_language_rules._DE_WORDS & bob_language_rules._EN_WORDS)
+    assert "an" not in bob_language_rules._EN_WORDS
+    assert "an" in bob_language_rules._NEUTRAL
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Wie schließe ich den Servo an?", "de"),
+        ("Wie schliesse ich den Servo an?", "de"),
+        ("Hänge ich das an den Kopf an?", "de"),
+        ("Connect an servo to the head", "en"),
+        ("This is an overview", "en"),
+        ("an", None),
+        # A genuinely mixed sentence stays unclear.
+        ("Wie do I print den Kopf?", None),
+    ],
+)
+def test_shared_words_do_not_decide_the_language(text, expected):
+    assert clear_language(text) == expected
+
+
+def test_a_clear_german_question_after_an_english_turn_is_answered_in_german(
+    app, client
+):
+    chat = bob_chat(client)
+    assert "Next step 1" in ask(client, chat, "Where are we?")
+    assert "Stand:" in ask(client, chat, "Wie schließe ich den Servo an?")
+    # A truly mixed question inherits the last clear turn (German here).
+    assert "Stand:" in ask(client, chat, "Wie do I print den Kopf?")
+    assert state(client)["last"] is None

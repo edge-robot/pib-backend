@@ -6,7 +6,7 @@ English and is never translated.
 
 Three pure parts, no I/O, no model, no setting, no persistence:
 
-* ``clear_language``: deterministic whole-word rules, one text at a time;
+* ``clear_language`` (shared rules in ``pib_hermes_config``): deterministic whole-word rules, one text at a time;
 * ``reply_language``: the current text wins, else the newest clear earlier
   builder text of the same verified chat, else German;
 * ``render``: one set of semantic keys with one authored template per language.
@@ -16,155 +16,27 @@ Pattern: rule table + template table with import-time parity validation.
 
 from __future__ import annotations
 
-import re
 import string
-from typing import Iterable, Literal, Mapping, Optional
+from typing import Mapping, Optional
 
-Language = Literal["de", "en"]
-MessageKey = str
-DEFAULT_LANGUAGE: Language = "de"
-LANGUAGES: tuple = ("de", "en")
+# The rules are shared with the chat node; re-exported here so callers and
+# tests keep one place to import from.
+from pib_hermes_config.bob_reply_language import (  # noqa: F401
+    CONFIRM,
+    DEFAULT_LANGUAGE,
+    LANGUAGES,
+    START,
+    Language,
+    MessageKey,
+    asks_for_a_language,
+    clear_language,
+    reply_language,
+)
+
 
 
 class RenderError(Exception):
     """A template could not be rendered. The text never carries the raw cause."""
-
-
-# --- language rules -------------------------------------------------------
-
-# Whole-word cues only. Words that are the same or valid in both languages
-# (pib, edu, pro, expert, motor, servo, ok, status, start, test, commit, bin,
-# was, die, also, pins) are deliberately in neither set: they are neutral.
-_DE_WORDS = frozenset(
-    """ja nein bitte ich du dir mich mein meine meinen wir uns wo wie welche
-    welcher welchen welches wann warum wer wieso und oder nicht kein keine
-    das der den dem des ein eine einen einem mit von für auf zu zum zur
-    ist sind habe hast hat kannst kann könntest würdest soll muss
-    drucke drucken druck bewege bewegen dreh drehe drehen neige nicke
-    schritt schritte erledigt fertig abgeschlossen bestätigt bestätigen
-    nächster nächsten nächste nächstes zuerst jetzt als dann danach
-    bau aufbau starten beginnen kopf nacken teile teil besteht bestehen
-    gehört gehören enthält überblick zusammen projekt dokumentation
-    quellenstand bücher buch stehen weiter geht es verkabeln verkabelung
-    verkabele belegung pinbelegung schraube englisch deutsch französisch
-    spanisch italienisch sprich sprechen antworte antworten schreib
-    schreibe sprache danke""".split()
-)
-_EN_WORDS = frozenset(
-    """yes no please i you your me my we us where how which what when why who
-    and or not the a an of to on at with from for is are have has can
-    could would should must do does it this that
-    print printing move turn tilt rotate
-    step steps done complete completed confirm confirmed next first now then
-    build begin head neck part parts consists consist overview project
-    documentation books book source wiring wire cable check thanks
-    english german french spanish italian speak talk answer reply respond
-    write language""".split()
-)
-# Words that look like cues but exist in both languages as different things.
-_NEUTRAL = frozenset(
-    "pib edu pro expert advanced motor servo ok okay status start test commit "
-    "bin was die also pins pin cerebra".split()
-)
-
-_TOKEN = re.compile(r"[a-zäöüß]+")
-_UMLAUT = re.compile(r"[äöüß]")
-
-# Complete localized commands (the phrases Bob advertises and the parser
-# accepts). A command names its language only when every keyword is from one
-# language; "step 3 erledigt" is a mix and decides nothing by itself.
-_CMD_DE = frozenset(
-    "ja ich habe schritt ist erledigt fertig abgeschlossen bestätigt".split()
-)
-_CMD_EN = frozenset("yes step is done complete".split())
-_END = r"\s*[.!]*"
-# The number names the step the builder means, so an old "done" cannot confirm a
-# step that was offered later. One definition: the service parses with these.
-CONFIRM = re.compile(
-    r"(?:ja,?\s+)?(?:ich habe\s+)?(?:schritt|step)\s+(\d+)\s+(?:ist\s+|is\s+)?"
-    r"(?:erledigt|fertig|abgeschlossen|bestätigt|done|complete)" + _END
-)
-START = re.compile(
-    r"(?:bau|aufbau|build)\s+(?:starten|beginnen)" + _END + r"|start build" + _END
-)
-
-
-def _normal(text: str) -> str:
-    return " ".join(text.lower().split())
-
-
-def _command_language(words: str) -> Optional[Language]:
-    if START.fullmatch(words):
-        return "en" if words.startswith("start") else "de"
-    if CONFIRM.fullmatch(words):
-        tokens = set(_TOKEN.findall(words))
-        de, en = tokens & _CMD_DE, tokens & _CMD_EN
-        # "ist" and "is" are each language's own word; "ja" and "yes" likewise.
-        if de and not en:
-            return "de"
-        if en and not de:
-            return "en"
-    return None
-
-
-def clear_language(text: str) -> Optional[Language]:
-    """German or English when the text clearly is one; None when unclear.
-
-    Unclear means no cue at all (``ok``, numbers, emoji) or cues of both
-    languages. A complete localized start or confirmation command is decided
-    first, because its keywords are exactly the advertised phrase.
-    """
-    words = _normal(text)
-    command = _command_language(words)
-    if command:
-        return command
-    tokens = [t for t in _TOKEN.findall(words) if t not in _NEUTRAL]
-    de = sum(1 for t in tokens if t in _DE_WORDS) + len(_UMLAUT.findall(words))
-    en = sum(1 for t in tokens if t in _EN_WORDS)
-    # A single umlaut inside an unknown word is still a German letter, but a
-    # text with English cues next to it is a mix and stays unclear.
-    if de and not en:
-        return "de"
-    if en and not de:
-        return "en"
-    return None
-
-
-def reply_language(text: str, prior_builder_messages: Iterable[str]) -> Language:
-    """Language of Bob's answer: now, else newest clear builder turn, else German.
-
-    ``prior_builder_messages`` is newest first and holds only the builder's own
-    texts of the one verified chat. It may be lazy: it is read only when the
-    current text is unclear, and only until the first clear turn.
-    """
-    current = clear_language(text)
-    if current:
-        return current
-    for earlier in prior_builder_messages:
-        found = clear_language(earlier)
-        if found:
-            return found
-    return DEFAULT_LANGUAGE
-
-
-# "Speak French", "Sprich Englisch", "auf Englisch bitte": a request about the
-# language itself. It never changes progress; Bob explains what he supports.
-_LANGUAGE_NAMES = (
-    r"englisch\w*|deutsch\w*|französisch\w*|spanisch\w*|italienisch\w*|"
-    r"english|german|french|spanish|italian|dutch|polish|turkish|russian|"
-    r"chinese|japanese|portuguese|niederländisch\w*|polnisch\w*|türkisch\w*"
-)
-_LANGUAGE_REQUEST = re.compile(
-    rf"\b(?:sprich\w*|sprechen|antwort\w*|schreib\w*|rede\w*|wechsle\w*|speak\w*|"
-    rf"answer|reply|respond|write|talk|switch|change|auf|in|to)\s+"
-    rf"(?:(?:bitte|please|auf|in|to|nach|zu|the|das)\s+)*(?:{_LANGUAGE_NAMES})\b|"
-    rf"\b(?:{_LANGUAGE_NAMES})\s*,?\s*(?:bitte|please)\b"
-)
-
-
-def asks_for_a_language(text: str) -> bool:
-    """True when the text asks Bob to use some language."""
-    return bool(_LANGUAGE_REQUEST.search(_normal(text)))
 
 
 # --- templates ------------------------------------------------------------

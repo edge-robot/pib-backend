@@ -10,6 +10,11 @@ from typing import Any, Optional
 
 from pib_hermes_config import build_assistant as _policy
 from pib_hermes_config.build_assistant import is_bob, log_refusal
+from pib_hermes_config.bob_reply_language import (
+    clear_language,
+    node_message,
+    reply_language,
+)
 from pib_hermes_config.local_model import iter_reply
 from pib_hermes_config.channel import direct_system_prompt
 from pib_hermes_config.turn_taking import next_speech_delta, speech_result_tail
@@ -33,12 +38,10 @@ def _chat():
     return mod
 
 
-#: What the builder reads when a turn is stopped before anything is stored.
+#: What the builder reads when a turn is stopped before the owner is known to
+#: be Bob. German only: no verified Bob chat, so no builder language exists. The
+#: lines after the owner check are paired in ``bob_reply_language`` (ADR D17).
 _CLOSED_REASONS = {
-    "question_empty": (
-        "Die Frage an Bob ist leer. "
-        "Es wurde nichts gespeichert und nichts ausgeführt."
-    ),
     "owner_unverified": (
         "Der Chat konnte nicht eindeutig zugeordnet werden. "
         "Es wurde nichts gespeichert und nichts ausgeführt."
@@ -55,17 +58,13 @@ _CLOSED_REASONS = {
         "Der gelesene Chat ist nicht der angefragte. "
         "Es wurde nichts gespeichert und nichts ausgeführt."
     ),
-    "target_not_local": (
-        "Die lokale API-Adresse ist nicht eindeutig. "
-        "Es wurde nichts gespeichert und nichts ausgeführt."
-    ),
-    "question_not_stored": (
-        "Die Frage konnte nicht lokal gespeichert werden. Bob antwortet nicht."
-    ),
-    "reply_not_stored": (
-        "Bobs Antwort konnte nicht lokal gespeichert werden und wurde verworfen."
-    ),
 }
+
+
+#: Reasons whose line is paired German/English (they happen for a verified Bob chat).
+NODE_REASONS = frozenset(
+    {"question_empty", "target_not_local", "question_not_stored", "reply_not_stored"}
+)
 
 
 def _same_id(left, right) -> bool:
@@ -771,7 +770,22 @@ class ChatHermesMixin:
             ),
         )
 
-    def _abort_turn_closed(self, goal_handle, reason: str):
+    def _bob_language(self, chat_id: str, content: str, base: Optional[str]):
+        """Language of a Bob failure line: this text, else verified history, else German.
+
+        Called only after the owner is verified as Bob. The history comes over
+        the one checked base and is read only when the text itself is unclear;
+        ``base=None`` (route not yet checked) reads no history at all.
+        """
+        try:
+            if clear_language(content or ""):
+                return reply_language(content, ())
+            history = _policy.lookup_builder_history(chat_id, base) if base else []
+            return reply_language(content or "", history)
+        except Exception:  # noqa: BLE001 - a language problem never blocks the abort
+            return "de"
+
+    def _abort_turn_closed(self, goal_handle, reason: str, language=None):
         """Stop a turn before anything was stored or dispatched (ADR D14).
 
         The log line carries time, an operation id and a reason code only: no
@@ -781,22 +795,36 @@ class ChatHermesMixin:
         log_refusal("chat_turn", reason)
         goal_handle.abort()
         result = _chat().Chat.Result()
-        result.text = _CLOSED_REASONS.get(reason, _CLOSED_REASONS["owner_unverified"])
+        if language is not None and reason in NODE_REASONS:
+            result.text = node_message(language, reason)
+        else:
+            result.text = _CLOSED_REASONS.get(
+                reason, _CLOSED_REASONS["owner_unverified"]
+            )
         return result
 
-    def _finish_build_assistant_turn(self, goal_handle, chat_id: str, content: str):
+    def _finish_build_assistant_turn(
+        self, goal_handle, chat_id: str, content: str, base: Optional[str] = None
+    ):
         """Store and return the reply the API rendered for Bob. No model, no tool."""
         if goal_handle.is_cancel_requested:
             self._finish_cancelled_turn(chat_id, goal_handle)
             return _chat().Chat.Result()
         reply = _chat().voice_assistant_client.build_assistant_turn(chat_id, content)
-        reply = reply or "Bob ist gerade nicht verfügbar."
+        language = None
+        if not reply:
+            language = self._bob_language(chat_id, content, base)
+            reply = node_message(language, "bob_unavailable")
         # Bob's answer goes only over the checked local transport. A failed
         # write is no success: the builder must not see an answer that was lost.
         if not self.create_chat_message(
             chat_id, reply, False, False, True, local_only=True
         ):
-            return self._abort_turn_closed(goal_handle, "reply_not_stored")
+            return self._abort_turn_closed(
+                goal_handle,
+                "reply_not_stored",
+                language or self._bob_language(chat_id, content, base),
+            )
         if self._turn_trace_turn_id:
             self._emit_turn_state(self._turn_trace_turn_id, STATE_COMPLETED, chat_id)
         goal_handle.succeed()
@@ -872,16 +900,31 @@ class ChatHermesMixin:
             # route the writes and the turn will use must be that same base
             # (ADR D14), settled before the first POST.
             if not self._bob_routes_are_the_checked_base(owner_base):
-                return self._abort_turn_closed(goal_handle, "target_not_local")
+                # The base is unchecked: no history is read, only the text.
+                return self._abort_turn_closed(
+                    goal_handle,
+                    "target_not_local",
+                    self._bob_language(chat_id, content, None),
+                )
             # A question that was never typed has nothing to store; the turn
             # must not start and answer alone (chat.py reports "" as success).
             if not str(content or "").strip():
-                return self._abort_turn_closed(goal_handle, "question_empty")
+                return self._abort_turn_closed(
+                    goal_handle,
+                    "question_empty",
+                    self._bob_language(chat_id, content, owner_base),
+                )
             if not self.create_chat_message(
                 chat_id, content, True, False, True, local_only=True
             ):
-                return self._abort_turn_closed(goal_handle, "question_not_stored")
-            return self._finish_build_assistant_turn(goal_handle, chat_id, content)
+                return self._abort_turn_closed(
+                    goal_handle,
+                    "question_not_stored",
+                    self._bob_language(chat_id, content, owner_base),
+                )
+            return self._finish_build_assistant_turn(
+                goal_handle, chat_id, content, owner_base
+            )
 
         # Eva: her regular transport, but the personality is read and matched
         # with the owner before her user line is written, so a contradiction

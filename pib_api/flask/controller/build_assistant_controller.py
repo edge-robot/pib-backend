@@ -66,8 +66,10 @@ def confirm():
     return jsonify(state)
 
 
-# Enough turns to find one clear language; the history is never read in full.
-MAX_LANGUAGE_HISTORY = 20
+# Rows read per query. The history is paged, never cut off: a clear turn is
+# found however many unclear ones came after it (the walk stops at the first
+# clear turn, so a normal chat reads one page at most).
+HISTORY_PAGE = 20
 
 
 def _builder_history(chat_id: str):
@@ -75,20 +77,27 @@ def _builder_history(chat_id: str):
 
     Only called with the id of a chat whose owner was just checked as Bob. Reads
     nothing when the current text is already clear, and never an assistant line
-    or another chat.
+    or another chat. Pages through the chat's builder rows until the caller
+    stops or the rows are exhausted.
     """
-    try:
-        rows = (
-            ChatMessage.query.filter_by(chat_id=chat_id, is_user=True)
-            .order_by(ChatMessage.timestamp.desc(), ChatMessage.id.desc())
-            .limit(MAX_LANGUAGE_HISTORY)
-            .all()
-        )
-    except Exception:  # noqa: BLE001 - history is optional; German is the default
-        db.session.rollback()
-        return
-    for row in rows:
-        yield row.content
+    offset = 0
+    while True:
+        try:
+            rows = (
+                ChatMessage.query.filter_by(chat_id=chat_id, is_user=True)
+                .order_by(ChatMessage.timestamp.desc(), ChatMessage.id.desc())
+                .offset(offset)
+                .limit(HISTORY_PAGE)
+                .all()
+            )
+        except Exception:  # noqa: BLE001 - history is optional; German is the default
+            db.session.rollback()
+            return
+        for row in rows:
+            yield row.content
+        if len(rows) < HISTORY_PAGE:
+            return
+        offset += HISTORY_PAGE
 
 
 @bp.route("/turn", methods=["POST"])

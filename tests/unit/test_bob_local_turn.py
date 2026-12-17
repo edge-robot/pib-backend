@@ -867,7 +867,8 @@ def test_an_empty_bob_question_stops_before_the_turn_and_stores_nothing(wiring, 
     w.state.owner = BOB_ID
     w.goal.request.text = text
     w.run()
-    assert [e[:2] for e in w.state.events] == [("GET", "owner")]  # no POST at all
+    # No POST at all; the one extra GET reads this chat's history for the language.
+    assert [e[:2] for e in w.state.events] == [("GET", "owner"), ("GET", "messages")]
     assert w.posts() == [] and w.state.messages == []
     assert w.dispatches() == []
     w.goal.abort.assert_called_once()
@@ -1299,3 +1300,195 @@ def test_the_loopback_guard_is_active_in_this_module(only_loopback):
         socket.getaddrinfo("example.invalid", 80)
     assert {kind for kind, _ in only_loopback} == {"connect", "lookup"}
     only_loopback.clear()  # the attempts were deliberate; the end-of-test assert stays quiet
+
+
+# --- review-001 finding 1: Bob's failure lines follow the builder ------------
+
+ENGLISH_QUESTION = "Which screw belongs to head step 3?"
+
+
+def _builder_rows(w, *texts):
+    """Earlier builder lines, newest first as the API lists them (time rises)."""
+    w.state.messages = [
+        {
+            "messageId": f"h{i}",
+            "timestamp": f"2026-12-17T09:00:{i:02d}Z",
+            "isUser": True,
+            "content": text,
+        }
+        for i, text in enumerate(texts)
+    ]
+
+
+@pytest.mark.parametrize(
+    "question,expected",
+    [
+        (ENGLISH_QUESTION, "Bob is not available right now."),
+        ("Welche Schraube gehört an Kopfschritt 3?", "Bob ist gerade nicht verfügbar."),
+    ],
+)
+def test_bob_unavailable_answers_in_the_builders_language(wiring, question, expected):
+    w = wiring
+    w.goal.request.text = question
+    w.state.turn_reply = ""  # the API gave nothing
+    w.run()
+    assert w.stored()[-1] == expected
+    assert w.result.text == expected
+
+
+@pytest.mark.parametrize(
+    "question,expected",
+    [
+        (ENGLISH_QUESTION, "Bob's answer could not be stored locally and was discarded."),
+        (
+            "Welche Schraube gehört an Kopfschritt 3?",
+            "Bobs Antwort konnte nicht lokal gespeichert werden und wurde verworfen.",
+        ),
+    ],
+)
+def test_a_lost_reply_is_reported_in_the_builders_language(wiring, question, expected):
+    w = wiring
+    w.goal.request.text = question
+    original = w.node.create_chat_message
+    calls = []
+
+    def second_write_fails(*args, **kwargs):
+        calls.append(args[1])
+        if len(calls) == 2:
+            w.state.override["messages"] = (500, None, b"{}")
+        return original(*args, **kwargs)
+
+    w.node.create_chat_message = second_write_fails
+    w.run()
+    assert w.result.text == expected
+
+
+@pytest.mark.parametrize(
+    "question,expected",
+    [
+        (ENGLISH_QUESTION, "The question could not be stored locally. Bob does not answer."),
+        (
+            "Welche Schraube gehört an Kopfschritt 3?",
+            "Die Frage konnte nicht lokal gespeichert werden. Bob antwortet nicht.",
+        ),
+    ],
+)
+def test_a_lost_question_is_reported_in_the_builders_language(wiring, question, expected):
+    w = wiring
+    w.goal.request.text = question
+    w.state.override["messages"] = (500, None, b"{}")
+    w.run()
+    assert w.result.text == expected
+    w.goal.succeed.assert_not_called()
+
+
+def test_an_empty_question_follows_the_verified_history_or_defaults_to_german(wiring):
+    w = wiring
+    w.goal.request.text = ""
+    _builder_rows(w, "Where are we?", "ok", "2")
+    w.run()
+    assert w.result.text == "The question to Bob is empty. Nothing was stored and nothing was run."
+    assert w.posts() == []
+
+
+def test_an_empty_question_without_history_is_german(wiring):
+    w = wiring
+    w.goal.request.text = "  "
+    w.run()
+    assert w.result.text.startswith("Die Frage an Bob ist leer")
+
+
+def test_the_current_clear_text_wins_over_opposite_history(wiring):
+    w = wiring
+    _builder_rows(w, "Wo stehen wir?")
+    w.goal.request.text = ENGLISH_QUESTION
+    w.state.turn_reply = ""
+    w.run()
+    assert w.result.text == "Bob is not available right now."
+    # The text was clear, so the history was never fetched.
+    assert ("GET", "messages", 200) not in w.state.events
+
+
+def test_assistant_lines_and_a_foreign_history_never_set_the_language(wiring):
+    w = wiring
+    w.state.messages = [
+        {
+            "messageId": "a1",
+            "timestamp": "2026-12-17T09:00:01Z",
+            "isUser": False,
+            "content": "Where are we? Progress: 0 of 3 steps confirmed.",
+        }
+    ]
+    w.goal.request.text = ""
+    w.run()
+    assert w.result.text.startswith("Die Frage an Bob ist leer")
+
+
+@pytest.mark.parametrize("status", [500, 302])
+def test_unreadable_history_falls_back_to_german(wiring, status):
+    w = wiring
+    _builder_rows(w, "Where are we?")
+    # An empty question stores nothing, so the override hits only the history GET.
+    w.state.override["messages"] = (status, w.location(status)[1], b"{}")
+    w.goal.request.text = ""
+    w.run()
+    assert w.result.text.startswith("Die Frage an Bob ist leer")
+    assert ThirdParty.hits == []  # a redirect is never followed
+
+
+def test_an_unchecked_base_reads_only_the_text_for_the_language(wiring, monkeypatch):
+    w = wiring
+    _builder_rows(w, "Where are we?")
+    w.goal.request.text = ""
+    monkeypatch.setattr(
+        w.node, "_bob_routes_are_the_checked_base", lambda base: False
+    )
+    w.run()
+    # target_not_local with no clear text: no history over an unchecked base.
+    assert w.result.text.startswith("Die lokale API-Adresse")
+    assert ("GET", "messages", 200) not in w.state.events
+
+
+def test_an_english_unchecked_base_line_follows_the_text(wiring, monkeypatch):
+    w = wiring
+    w.goal.request.text = ENGLISH_QUESTION
+    monkeypatch.setattr(
+        w.node, "_bob_routes_are_the_checked_base", lambda base: False
+    )
+    w.run()
+    assert w.result.text == (
+        "The local API address is not unambiguous. "
+        "Nothing was stored and nothing was run."
+    )
+
+
+def test_the_node_lines_are_paired_without_placeholders():
+    from pib_hermes_config import bob_reply_language as rules
+
+    rules.validate_node_templates(rules.NODE_TEMPLATES)
+    with pytest.raises(rules.NodeTemplateMismatch):
+        rules.validate_node_templates({"k": ("nur deutsch",)})
+    with pytest.raises(rules.NodeTemplateMismatch):
+        rules.validate_node_templates({"k": ("Hallo {x}", "Hello {x}")})
+    for key in ("question_empty", "question_not_stored", "reply_not_stored",
+                "target_not_local", "bob_unavailable"):
+        assert rules.node_message("de", key) != rules.node_message("en", key)
+
+
+def test_an_eva_turn_never_runs_bobs_language_helpers(wiring, monkeypatch):
+    from pib_hermes_config import bob_reply_language as rules
+    import voice_assistant.chat_hermes_mixin as mixin
+
+    def boom(*_a, **_k):
+        raise AssertionError("Bob's language helper ran for Eva")
+
+    for name in ("clear_language", "reply_language", "node_message"):
+        monkeypatch.setattr(mixin, name, boom)
+        monkeypatch.setattr(rules, name, boom)
+    w = wiring
+    w.state.owner = EVA_ID
+    w.state.chat_personality = EVA_ID
+    w.run()
+    assert w.stored() == [QUESTION, "NOT OK"]
+    assert [e[1] for e in w.dispatches()] == ["hermes"]
+    w.goal.abort.assert_not_called()
