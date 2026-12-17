@@ -122,6 +122,16 @@ class OwnerLookupFailed(Exception):
     """The API could not say who owns a chat; the answer is not "nobody"."""
 
 
+def checked_api_base() -> Optional[str]:
+    """The configured API base without a trailing slash, or None if not local.
+
+    The one place that reads ``FLASK_API_BASE_URL`` for the owner lookup; the
+    Bob turn compares the client's own routes against this value (ADR D14).
+    """
+    base = os.environ.get("FLASK_API_BASE_URL", "http://flask-app:5000").rstrip("/")
+    return base if is_api_url(base) else None
+
+
 def lookup_chat_owner(chat_id: str) -> Optional[str]:
     """The personality id that owns ``chat_id``.
 
@@ -131,8 +141,8 @@ def lookup_chat_owner(chat_id: str) -> Optional[str]:
     not proof that the chat is not Bob's). An unclear owner never reads as
     "not Bob".
     """
-    base = os.environ.get("FLASK_API_BASE_URL", "http://flask-app:5000").rstrip("/")
-    if not is_api_url(base):
+    base = checked_api_base()
+    if base is None:
         raise OwnerLookupFailed("api_not_local")
     url = f"{base}/voice-assistant/chat/{quote(str(chat_id), safe='')}/owner"
     try:

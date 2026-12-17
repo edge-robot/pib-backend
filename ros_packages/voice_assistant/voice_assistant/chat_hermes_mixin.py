@@ -47,6 +47,14 @@ _CLOSED_REASONS = {
         "Besitzer und Profil des Chats passen nicht zusammen. "
         "Es wurde nichts gespeichert und nichts ausgeführt."
     ),
+    "chat_mismatch": (
+        "Der gelesene Chat ist nicht der angefragte. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
+    "target_not_local": (
+        "Die lokale API-Adresse ist nicht eindeutig. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
     "question_not_stored": (
         "Die Frage konnte nicht lokal gespeichert werden. Bob antwortet nicht."
     ),
@@ -54,6 +62,16 @@ _CLOSED_REASONS = {
         "Bobs Antwort konnte nicht lokal gespeichert werden und wurde verworfen."
     ),
 }
+
+
+def _same_id(left, right) -> bool:
+    """Both are non-empty strings naming the same id (case and padding ignored)."""
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and bool(left.strip())
+        and left.strip().lower() == right.strip().lower()
+    )
 
 
 class ChatHermesMixin:
@@ -783,6 +801,21 @@ class ChatHermesMixin:
         result.text_type = _chat().Chat.Goal.TEXT_TYPE_SENTENCE
         return result
 
+    def _bob_routes_are_the_checked_base(self) -> bool:
+        """True when owner lookup and all Bob routes use one checked local base.
+
+        The lookup reads the environment per call, the client binds its URLs at
+        import; two different but individually allowed bases, or an old path
+        prefix, would pass a host check and still send the first POST elsewhere.
+        """
+        try:
+            base = _policy.checked_api_base()
+            return base is not None and _chat().voice_assistant_client.routes_match(
+                base
+            )
+        except Exception:  # noqa: BLE001 - any doubt means closed
+            return False
+
     def _resolve_chat_owner(self, chat_id: str) -> Optional[str]:
         """The confirmed owner of ``chat_id`` from the local API, else None.
 
@@ -815,9 +848,9 @@ class ChatHermesMixin:
         if turn_id:
             self._emit_turn_state(turn_id, STATE_RUNNING, chat_id)
 
-        self.get_logger().info(
-            f"[PERF_TRACE] ROS_SERVICE_RECV chat={chat_id} elapsed_ms=0.00"
-        )
+        # No chat id here: this line is written before the owner is confirmed,
+        # so it would reach the log even for a turn that is refused (ADR D10).
+        self.get_logger().info("[PERF_TRACE] ROS_SERVICE_RECV elapsed_ms=0.00")
 
         # Who owns this chat is settled first, from the local API, before any
         # line is written or any GET that routes the turn (ADR D14). Unclear
@@ -828,6 +861,11 @@ class ChatHermesMixin:
         if is_bob(owner):
             # The owner is the authority: no further GET is needed to route
             # Bob, and both of his lines go over the checked local transport.
+            # One checked base serves the whole turn: the owner lookup and every
+            # route the writes and the turn will use must be that same base
+            # (ADR D14), settled before the first POST.
+            if not self._bob_routes_are_the_checked_base():
+                return self._abort_turn_closed(goal_handle, "target_not_local")
             if not self.create_chat_message(
                 chat_id, content, True, False, True, local_only=True
             ):
@@ -838,16 +876,23 @@ class ChatHermesMixin:
         # with the owner before her user line is written, so a contradiction
         # leaves no trace.
         with self.voice_assistant_client_lock:
-            successful, personality = (
-                _chat().voice_assistant_client.get_personality_from_chat(chat_id)
+            successful, chat, personality = (
+                _chat().voice_assistant_client.get_chat_and_personality(chat_id)
             )
-        if not successful or personality is None:
+        if not successful or chat is None or personality is None:
             return self._abort_turn_closed(goal_handle, "chat_unresolved")
+        # Four ids must agree before anything is written: the chat asked for
+        # and the chat read, and the owner, the chat's persona and the persona
+        # delivered. Anything else is a contradiction, not a guess.
+        if not _same_id(getattr(chat, "chatId", None), chat_id):
+            return self._abort_turn_closed(goal_handle, "chat_mismatch")
         personality_id = getattr(personality, "personality_id", None)
+        chat_persona = getattr(chat, "personality_id", None)
         if (
             not isinstance(personality_id, str)
             or is_bob(personality_id)
-            or personality_id.strip().lower() != owner.strip().lower()
+            or not _same_id(chat_persona, owner)
+            or not _same_id(personality_id, chat_persona)
         ):
             return self._abort_turn_closed(goal_handle, "owner_mismatch")
 

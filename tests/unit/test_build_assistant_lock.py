@@ -817,6 +817,9 @@ def test_chat_node_never_dispatches_for_bob(chat_module, chat_node, monkeypatch,
     client = chat_module.voice_assistant_client
     # The owner decides the path (ADR D14); no other GET is needed for Bob.
     monkeypatch.setattr(build_assistant, "lookup_chat_owner", lambda _id: BOB_ID)
+    # This node test uses a stub client; the real route check has its own tests.
+    monkeypatch.setattr(build_assistant, "checked_api_base", lambda: "http://x:5000")
+    monkeypatch.setattr(client, "routes_match", lambda _base: True, raising=False)
     reads = MagicMock()
     monkeypatch.setattr(client, "get_personality_from_chat", reads)
     chat_node.create_chat_message = MagicMock(return_value=True)

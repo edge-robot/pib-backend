@@ -25,6 +25,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import re
 import socket
 import sys
 import threading
@@ -359,7 +360,7 @@ class Wiring:
         self.goal.request.chat_id = CHAT
         self.goal.request.text = QUESTION
         self.goal.request.generate_code = False
-        self.goal.request.turn_id = ""
+        self.goal.request.turn_id = "turn-1"  # non-empty: the trace signals only then
 
     def close(self):
         self.server.shutdown()
@@ -429,7 +430,7 @@ class Wiring:
         return node
 
     def run(self):
-        with self.caplog.at_level(logging.INFO):
+        with self.caplog.at_level(logging.DEBUG):
             self.result = self.node._execute_chat_turn(self.goal)
         return self.result
 
@@ -446,6 +447,21 @@ class Wiring:
         ok, rows = self.chat_module.voice_assistant_client.get_all_chat_messages(CHAT)
         assert ok
         return [row.content for row in rows]
+
+    def states(self):
+        """The turn states the node published, in order (turn id, state)."""
+        return [
+            (call.args[0], call.args[1])
+            for call in self.node._emit_turn_state.call_args_list
+        ]
+
+    def records(self, own_lines_only=False):
+        """Every log message at every level, DEBUG and INFO included."""
+        lines = [record.getMessage() for record in self.caplog.records]
+        if own_lines_only:
+            # Eva's regular transport keeps its regular error log (brief-005).
+            lines = [x for x in lines if "Error sending HTTP-Request" not in x]
+        return lines
 
     def warnings(self):
         return [
@@ -479,6 +495,17 @@ def assert_stopped_closed(w, reason, own_lines_only=False):
     assert w.state.messages == []
     assert reason in " ".join(w.warnings())
     assert "operation=chat_turn" in " ".join(w.warnings())
+    from voice_assistant.chat_turn import STATE_COMPLETED
+
+    assert STATE_COMPLETED not in [state for _id, state in w.states()]
+    # The id is a real uuid4 hex, not a placeholder.
+    assert re.search(
+        r"operation=chat_turn id=[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15} ",
+        " ".join(w.warnings()),
+    )
+    # No log level carries the chat id or the text, INFO included: the line
+    # written on receipt comes before the owner check and must not name it.
+    assert_nothing_leaked(w, w.records(own_lines_only=own_lines_only))
     # Eva's own GETs keep their regular transport and its regular error log
     # (brief-005: out of scope), so only the refusal line is held to the rule.
     assert_nothing_leaked(
@@ -511,6 +538,13 @@ def test_bob_turn_settles_the_owner_before_any_write_and_stores_both_lines(wirin
     w.goal.abort.assert_not_called()
     assert w.dispatches() == []
     assert w.state.lock_free_during_owner is True  # looked up outside the lock
+    # The success signal really fires: "running" is allowed, "completed" required.
+    from voice_assistant.chat_turn import STATE_COMPLETED, STATE_RUNNING
+
+    assert w.states() == [
+        ("turn-1", STATE_RUNNING),
+        ("turn-1", STATE_COMPLETED),
+    ]
     assert_nothing_leaked(w)
 
 
@@ -607,6 +641,132 @@ def test_an_unreadable_chat_stops_eva_before_her_user_line_is_written(wiring):
     assert_stopped_closed(w, "reason=chat_unresolved", own_lines_only=True)
 
 
+def _chat_doc(chat_id=CHAT, persona=EVA_ID):
+    return (
+        200,
+        None,
+        json.dumps(
+            {"chatId": chat_id, "topic": "t", "personalityId": persona}
+        ).encode(),
+    )
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        # another chat that happens to have the same persona
+        ("other_chat_same_persona", "reason=chat_mismatch"),
+        # the chat says another persona than the owner, the persona answer says the owner's
+        ("chat_persona_differs_persona_has_owner_id", "reason=owner_mismatch"),
+        # the chat agrees with the owner, the persona answer is somebody else's
+        ("delivered_persona_differs", "reason=owner_mismatch"),
+        ("delivered_persona_is_bob", "reason=owner_mismatch"),
+        # a 2xx answer that lacks fields is a controlled stop, not a KeyError
+        ("chat_without_fields", "reason=chat_unresolved"),
+        ("chat_not_a_dict", "reason=chat_unresolved"),
+        ("personality_without_fields", "reason=chat_unresolved"),
+    ],
+)
+def test_eva_conflicts_and_incomplete_answers_write_and_dispatch_nothing(
+    wiring, case, reason
+):
+    w = wiring
+    other = "33333333-3333-4333-8333-333333333333"
+    w.state.owner = EVA_ID
+    if case == "other_chat_same_persona":
+        w.state.override["chat"] = _chat_doc(chat_id="another-chat")
+    elif case == "chat_persona_differs_persona_has_owner_id":
+        w.state.override["chat"] = _chat_doc(persona=other)
+    elif case == "delivered_persona_differs":
+        w.state.override["personality"] = (
+            200,
+            None,
+            json.dumps(personality_dto(other)).encode(),
+        )
+    elif case == "delivered_persona_is_bob":
+        w.state.override["personality"] = (
+            200,
+            None,
+            json.dumps(personality_dto(BOB_ID)).encode(),
+        )
+    elif case == "chat_without_fields":
+        w.state.override["chat"] = (200, None, json.dumps({"chatId": CHAT}).encode())
+    elif case == "chat_not_a_dict":
+        w.state.override["chat"] = (200, None, b"[]")
+    else:
+        w.state.override["personality"] = (
+            200,
+            None,
+            json.dumps({"personalityId": EVA_ID}).encode(),
+        )
+    w.run()  # must return, not raise
+    assert w.posts() == [] and w.dispatches() == []
+    assert_stopped_closed(w, reason, own_lines_only=True)
+
+
+@pytest.mark.parametrize("body", [b'{"messageId": "m1"}', b"[]", b'{"content": "x"}'])
+def test_an_incomplete_answer_when_the_question_is_stored_stops_before_the_turn(
+    wiring, body
+):
+    w = wiring
+    w.state.override["messages"] = (201, None, body)
+    w.run()  # a 2xx without the message fields is a controlled stop
+    assert w.state.events == [("GET", "owner", 200), ("POST", "messages", 201)]
+    assert w.dispatches() == [] and w.state.messages == []
+    w.goal.abort.assert_called_once()
+    w.goal.succeed.assert_not_called()
+    assert "reason=question_not_stored" in " ".join(w.warnings())
+    assert_nothing_leaked(w, w.records())
+
+
+@pytest.mark.parametrize("body", [b'{"messageId": "m2"}', b"[]"])
+def test_an_incomplete_answer_when_the_reply_is_stored_is_no_success(wiring, body):
+    w = wiring
+    original = w.node.create_chat_message
+    calls = []
+
+    def second_write_is_incomplete(*args, **kwargs):
+        calls.append(args[1])
+        if len(calls) == 2:
+            w.state.override["messages"] = (201, None, body)
+        return original(*args, **kwargs)
+
+    w.node.create_chat_message = second_write_is_incomplete
+    w.run()
+    assert w.state.events == [
+        ("GET", "owner", 200),
+        ("POST", "messages", 201),
+        ("POST", "turn", 200),
+        ("POST", "messages", 201),  # sent, but the answer cannot be trusted
+    ]
+    w.goal.abort.assert_called_once()
+    w.goal.succeed.assert_not_called()
+    from voice_assistant.chat_turn import STATE_COMPLETED
+
+    assert STATE_COMPLETED not in [state for _id, state in w.states()]
+    assert "reason=reply_not_stored" in " ".join(w.warnings())
+    assert_nothing_leaked(w, w.records())
+
+
+def test_eva_with_an_incomplete_message_answer_does_not_crash(wiring):
+    """Her regular transport stays; an answer without fields is only a failed write."""
+    w = wiring
+    w.state.owner = EVA_ID
+    w.state.override["messages"] = (201, None, b'{"messageId": "m1"}')
+    w.run()  # returns instead of raising KeyError
+    assert [e[1] for e in w.dispatches()] == ["hermes"]
+
+
+def test_no_log_level_carries_the_chat_id_when_a_turn_is_refused(wiring):
+    w = wiring
+    w.state.override["owner"] = (404, None, None)
+    w.run()
+    assert w.records()  # something was logged ...
+    for line in w.records():
+        assert CHAT not in line and "SECRETTEXT" not in line, line
+    assert any(r.levelno == logging.INFO for r in w.caplog.records)  # ... INFO included
+
+
 # --- 3. foreign base, proxy, redirects ---------------------------------------
 
 
@@ -636,26 +796,73 @@ def test_a_foreign_api_base_gives_zero_hits_and_stops_the_turn(
     assert_stopped_closed(w, "reason=owner_unverified")
 
 
-def test_client_constants_that_differ_from_the_checked_base_are_refused_at_send(
-    wiring, monkeypatch
-):
-    """The owner answers on the real API, but the client was bound elsewhere.
-
-    The environment is read per call, the client's URLs at import. A write must
-    check the address it is about to use, not the one the owner lookup used.
-    """
-    w = wiring
-    w.state.owner = BOB_ID
+def _bind_client_to_third_party(w, monkeypatch):
     _repoint_client(monkeypatch, w.chat_module, w.third_base, w.third.server_port)
     monkeypatch.setattr(w.chat_module.voice_assistant_client, "_LOCAL_API_PORT", w.port)
     monkeypatch.setattr(sys.modules["pib_api_client"], "LOCAL_API_PORT", w.port)
+
+
+def _bind_client_to_other_allowed_host(w, monkeypatch):
+    """Both bases pass the host list alone; they are not the same base."""
+    _repoint_client(monkeypatch, w.chat_module, f"http://localhost:{w.port}", w.port)
+
+
+def _bind_client_to_old_path_prefix(w, monkeypatch):
+    """Same host and port as the owner lookup, but an old path in front."""
+    _repoint_client(monkeypatch, w.chat_module, f"{w.base}/legacy", w.port)
+
+
+def _bind_package_prefix_only(w, monkeypatch):
+    monkeypatch.setattr(
+        sys.modules["pib_api_client"], "URL_PREFIX", f"http://localhost:{w.port}"
+    )
+
+
+def _bind_question_route_only(w, monkeypatch):
+    client = w.chat_module.voice_assistant_client
+    monkeypatch.setattr(
+        client, "CHAT_MESSAGES_URL", f"{w.base}/legacy/voice-assistant/chat/%s/messages"
+    )
+
+
+def _bind_turn_route_only(w, monkeypatch):
+    client = w.chat_module.voice_assistant_client
+    monkeypatch.setattr(
+        client, "BUILD_TURN_URL", f"{w.base}/legacy/build-assistant/turn"
+    )
+
+
+@pytest.mark.parametrize(
+    "bind",
+    [
+        _bind_client_to_third_party,
+        _bind_client_to_other_allowed_host,
+        _bind_client_to_old_path_prefix,
+        _bind_package_prefix_only,
+        _bind_question_route_only,
+        _bind_turn_route_only,
+    ],
+    ids=lambda f: f.__name__.removeprefix("_bind_"),
+)
+def test_routes_that_differ_from_the_checked_base_are_refused_before_the_first_post(
+    wiring, monkeypatch, bind
+):
+    """The owner answers on the real API, but a concrete route is bound elsewhere.
+
+    The environment is read per call, the client's URLs at import. Each route
+    the turn will use must be the checked base before anything is posted, also
+    when the other base is allowed on its own and the host and port match.
+    """
+    w = wiring
+    w.state.owner = BOB_ID
+    bind(w, monkeypatch)
     w.run()
     assert [e[:2] for e in w.state.events] == [("GET", "owner")]  # nothing stored
+    assert w.posts() == [] and w.state.messages == []
     w.goal.abort.assert_called_once()
     w.goal.succeed.assert_not_called()
     assert ThirdParty.hits == []
-    assert "reason=target_not_local" in w.caplog.text
-    assert "reason=question_not_stored" in " ".join(w.warnings())
+    assert_stopped_closed(w, "reason=target_not_local")
 
 
 def test_an_environment_proxy_without_no_proxy_is_ignored_for_bob(wiring):
@@ -742,7 +949,11 @@ def test_a_redirect_when_the_reply_is_stored_is_no_success_and_counts_what_lande
     assert [row["content"] for row in w.state.messages] == [QUESTION]
     w.goal.abort.assert_called_once()
     w.goal.succeed.assert_not_called()
-    w.node._emit_turn_state.assert_not_called()  # no "completed" for a lost answer
+    # "running" was published at the start; "completed" must not follow a lost answer.
+    from voice_assistant.chat_turn import STATE_COMPLETED, STATE_RUNNING
+
+    assert w.states() == [("turn-1", STATE_RUNNING)]
+    assert STATE_COMPLETED not in [state for _id, state in w.states()]
     assert ThirdParty.hits == []
     assert "reason=reply_not_stored" in " ".join(w.warnings())
 
@@ -910,9 +1121,15 @@ def test_the_probe_asks_for_exactly_the_word_of_the_decision(
         ("Ok", True),
         ("OK.", True),
         ("OK!", True),
-        ("  OK  ", True),
+        ("OK  ", True),
         ("OK.\n", True),
-        ("\nOK", True),
+        # only trailing whitespace: nothing may come before the word
+        ("\nOK", False),
+        ("\n\nOK.", False),
+        (" OK", False),
+        ("  OK  ", False),
+        ("\tOK", False),
+        ({"final_response": "\nOK"}, False),
         ({"final_response": "OK"}, True),
         ({"final_response": "ok!"}, True),
         # the two findings of review-003-task-7
@@ -1017,6 +1234,7 @@ def policy_status(port_url):
 NEGATIVE_ANSWERS = [
     pytest.param("NOT OK", id="not-ok"),
     pytest.param({"final_response": "Error: expected OK"}, id="error-text-object"),
+    pytest.param("\nOK", id="leading-newline"),
 ]
 
 

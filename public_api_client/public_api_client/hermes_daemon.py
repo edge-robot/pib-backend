@@ -847,10 +847,11 @@ def check_bob_policy() -> None:
 BOB_PROBE_PROMPT = "Reply with exactly the single word OK and nothing else."
 
 # The whole answer must be the word: a search would also pass "NOT OK" or
-# "Error: expected OK". Only one trailing "." or "!" and surrounding
-# whitespace are tolerated, because each more tolerance is a way back to
-# "contains". "okay" is deliberately not accepted (D15).
-_PROBE_OK = re.compile(r"\s*ok[.!]?\s*", re.IGNORECASE)
+# "Error: expected OK". Only one trailing "." or "!" and trailing whitespace
+# are tolerated, because each more tolerance is a way back to "contains".
+# Leading whitespace is not: "\nOK" is not the answer that was asked for.
+# "okay" is deliberately not accepted either (D15).
+_PROBE_OK = re.compile(r"ok[.!]?\s*", re.IGNORECASE)
 
 
 def _is_probe_success(reply: object) -> bool:

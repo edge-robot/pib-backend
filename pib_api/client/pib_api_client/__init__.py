@@ -36,6 +36,8 @@ URL_PREFIX = os.getenv("FLASK_API_BASE_URL", "http://localhost:5000")
 #: The device's own Flask API: compose name or loopback, fixed port, plain http.
 LOCAL_API_HOSTS = ("flask-app", "localhost", "127.0.0.1", "::1")
 LOCAL_API_PORT = 5000
+#: Every local-only write goes to a chat route; nothing else may carry Bob's text.
+LOCAL_API_CHAT_PATH = "/voice-assistant/chat/"
 #: Bound for one local-only call; the API is on this device, so no long wait.
 LOCAL_ONLY_TIMEOUT = 10
 
@@ -51,8 +53,8 @@ def is_local_api_target(url: str) -> bool:
     """True when ``url`` (a full request URL) really points at this device's API.
 
     Checked on the URL that is about to be sent, not on a configured base:
-    scheme http, an allowed host, the API port, no credentials, no query and
-    no fragment.
+    scheme http, an allowed host, the API port, no credentials, no query,
+    no fragment and the chat route path.
     """
     try:
         parts = urlparse(str(url or ""))
@@ -64,6 +66,9 @@ def is_local_api_target(url: str) -> bool:
             and not parts.password
             and not parts.query
             and not parts.fragment
+            # No path prefix in front of the API: an old "/legacy" route on the
+            # same host and port is not this device's chat API.
+            and parts.path.startswith(LOCAL_API_CHAT_PATH)
         )
     except (ValueError, TypeError):
         return False

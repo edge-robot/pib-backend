@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 from typing import Any, Optional, Tuple, List
 from urllib.request import Request, urlopen
 
+import pib_api_client
 from pib_api_client import send_request, URL_PREFIX
 
 ASSISTANT_MODEL_URL = URL_PREFIX + "/assistant-model/%s"
@@ -173,6 +174,23 @@ def _is_local_api(url: str) -> bool:
         return False
 
 
+def routes_match(base: str) -> bool:
+    """True when every route of Bob's turn is exactly ``base`` plus its fixed path.
+
+    ``base`` is the checked local API base (no trailing slash). The client's
+    URLs are bound at import and the owner lookup reads the environment per
+    call, so they can differ; two individually allowed bases or an old path
+    prefix must not reach the first POST (ADR D14). Compared as whole strings.
+    """
+    return (
+        _is_local_api(base)
+        and URL_PREFIX.rstrip("/") == base
+        and pib_api_client.URL_PREFIX.rstrip("/") == base
+        and CHAT_MESSAGES_URL == base + "/voice-assistant/chat/%s/messages"
+        and BUILD_TURN_URL == base + "/build-assistant/turn"
+    )
+
+
 def build_assistant_turn(chat_id: str, text: str) -> Optional[str]:
     """Bob's server-side reply to one message, or None when it is unavailable.
 
@@ -248,14 +266,34 @@ def get_chat(chat_id: str) -> Tuple[bool, Optional[Chat]]:
     successful, chat_dto = send_request(request)
     if not successful or not isinstance(chat_dto, dict):
         return False, None
-    return True, Chat(chat_dto)
+    try:
+        return True, Chat(chat_dto)
+    except (KeyError, TypeError):
+        # A 2xx answer without the chat fields is no chat: report, do not raise.
+        return False, None
+
+
+def get_chat_and_personality(
+    chat_id: str,
+) -> Tuple[bool, Optional[Chat], Optional[Personality]]:
+    """The chat as read and the persona delivered for it, for an identity check.
+
+    ``get_personality_from_chat`` hands back only the persona and drops the
+    chat that was read; a caller that must compare the chat id and the chat's
+    persona with what it asked for (ADR D14) needs both.
+    """
+    successful, chat = get_chat(chat_id)
+    if not successful or chat is None:
+        return False, None, None
+    successful, personality = get_personality(chat.personality_id)
+    if not successful or personality is None:
+        return False, chat, None
+    return True, chat, personality
 
 
 def get_personality_from_chat(chat_id: str) -> Tuple[bool, Optional[Personality]]:
-    successful, chat = get_chat(chat_id)
-    if not successful or chat is None:
-        return False, None
-    return get_personality(chat.personality_id)
+    successful, chat, personality = get_chat_and_personality(chat_id)
+    return successful, personality
 
 
 def create_chat_message(
@@ -280,7 +318,11 @@ def create_chat_message(
     successful, chat_message_dto = send_request(request, local_only=local_only)
     if not successful or not isinstance(chat_message_dto, dict):
         return False, None
-    return True, ChatMessage(chat_message_dto)
+    try:
+        return True, ChatMessage(chat_message_dto)
+    except (KeyError, TypeError):
+        # Stored or not, an answer without the message fields cannot be trusted.
+        return False, None
 
 
 def delete_chat_message(chat_id: str, message_id: str) -> bool:
