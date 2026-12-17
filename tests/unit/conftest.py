@@ -58,8 +58,18 @@ def local_ollama_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(local_model_service, "fetch_tags", lambda: {"models": []})
 
 
+@pytest.fixture()
+def chat_owner_id() -> str:
+    """The owner the API reports for every chat in a test; modules override it.
+
+    The voice node matches this owner with the personality it reads for the
+    chat (ADR D14), so chat-turn modules return the id their personality has.
+    """
+    return "22222222-2222-4222-8222-222222222222"
+
+
 @pytest.fixture(autouse=True)
-def chat_owner_is_not_bob(monkeypatch: pytest.MonkeyPatch) -> None:
+def chat_owner_is_not_bob(monkeypatch: pytest.MonkeyPatch, chat_owner_id: str) -> None:
     """Agent turns read the chat's owner from the API (ADR D10); never the network here.
 
     Only a confirmed owner opens the agent path, so the generic stub confirms an
@@ -68,10 +78,48 @@ def chat_owner_is_not_bob(monkeypatch: pytest.MonkeyPatch) -> None:
     from pib_hermes_config import build_assistant
 
     monkeypatch.setattr(
-        build_assistant,
-        "lookup_chat_owner",
-        lambda _chat_id: "22222222-2222-4222-8222-222222222222",
+        build_assistant, "lookup_chat_owner", lambda _chat_id, base=None: chat_owner_id
     )
+
+
+#: Chat-turn modules whose tests mock ``get_personality_from_chat``; Eva's turn now
+#: reads chat and persona together (ADR D14), so they need the paired reader.
+_PERSONALITY_MOCK_MODULES = {
+    "test_chat_hermes_routing",
+    "test_chat_tool_capability_routing",
+    "test_chat_turn_cancel",
+}
+
+
+@pytest.fixture(autouse=True)
+def chat_and_personality_follows_personality_mock(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Let a mocked ``get_personality_from_chat`` also answer the paired reader.
+
+    The chat read back is the chat that was asked for, with the persona the mock
+    delivers; the real contradiction cases run over HTTP in test_bob_local_turn.
+    """
+    if request.module.__name__.split(".")[-1] not in _PERSONALITY_MOCK_MODULES:
+        return
+    import sys
+    from types import SimpleNamespace
+
+    vac = sys.modules.get("pib_api_client.voice_assistant_client")
+    if vac is None:
+        return
+
+    def paired(chat_id):
+        successful, personality = vac.get_personality_from_chat(chat_id)
+        if not successful or personality is None:
+            return False, None, None
+        chat = SimpleNamespace(
+            chatId=chat_id,
+            personality_id=getattr(personality, "personality_id", None),
+        )
+        return True, chat, personality
+
+    monkeypatch.setattr(vac, "get_chat_and_personality", paired, raising=False)
 
 
 @pytest.fixture(autouse=True)

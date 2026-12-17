@@ -820,18 +820,17 @@ def check_bob_policy() -> None:
     """Raise BobRefused unless a tool-free local agent really answers right now.
 
     Building the agent proves the tool list, not the model: the probe asks for
-    the word OK and accepts only a recognised, successful text answer that
-    contains it. Error objects, empty or unknown shapes and non-text values
-    are "not answering" (the general ``_coerce_reply`` stays as it is for Eva).
+    the single word OK and accepts only a recognised, successful text answer
+    that is that word and nothing else (ADR D15). Error objects, empty or
+    unknown shapes, non-text values and longer sentences are "not answering"
+    (the general ``_coerce_reply`` stays as it is for Eva).
     """
     from pib_hermes_config import profile_dir_for
 
     with hermes_home_scope(profile_dir_for(BOB_ID)):
         agent = _toolless_bob_agent()
         try:
-            reply = agent.run_conversation(
-                user_message="Reply with the single word OK."
-            )
+            reply = agent.run_conversation(user_message=BOB_PROBE_PROMPT)
         except BobRefused:
             raise
         except Exception:  # noqa: BLE001 - a silent model is "not available"
@@ -844,14 +843,23 @@ def check_bob_policy() -> None:
         raise BobRefused()
 
 
-_PROBE_OK = re.compile(r"\bok(ay)?\b", re.IGNORECASE)
+#: Exact wording of ADR D15; the strict comparison below depends on it.
+BOB_PROBE_PROMPT = "Reply with exactly the single word OK and nothing else."
+
+# The whole answer must be the word: a search would also pass "NOT OK" or
+# "Error: expected OK". Only one trailing "." or "!" and trailing whitespace
+# are tolerated, because each more tolerance is a way back to "contains".
+# Leading whitespace is not: "\nOK" is not the answer that was asked for.
+# "okay" is deliberately not accepted either (D15).
+_PROBE_OK = re.compile(r"ok[.!]?\s*", re.IGNORECASE)
 
 
 def _is_probe_success(reply: object) -> bool:
-    """True only for a known success shape whose text contains the word OK.
+    """True only for a known success shape whose whole text is the word OK.
 
     Known shapes: a plain string, or a turn result dict whose
     ``final_response`` is a string and which carries no error or failure flag.
+    Error flags are checked first and win over any text.
     """
     if isinstance(reply, dict):
         if reply.get("error") or reply.get("failed") is True:
@@ -861,7 +869,7 @@ def _is_probe_success(reply: object) -> bool:
         text = reply.get("final_response")
     else:
         text = reply
-    return isinstance(text, str) and bool(_PROBE_OK.search(text))
+    return isinstance(text, str) and bool(_PROBE_OK.fullmatch(text))
 
 
 MAX_CANDIDATES = 3

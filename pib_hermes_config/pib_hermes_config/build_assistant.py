@@ -86,6 +86,7 @@ def _fixed_route(url, hosts: tuple, port: int, paths: tuple) -> bool:
             and not parts.username
             and not parts.password
             and not parts.query
+            and not parts.fragment
             and parts.path.rstrip("/") in paths
         )
     except ValueError:
@@ -121,8 +122,23 @@ class OwnerLookupFailed(Exception):
     """The API could not say who owns a chat; the answer is not "nobody"."""
 
 
-def lookup_chat_owner(chat_id: str) -> Optional[str]:
+def checked_api_base() -> Optional[str]:
+    """The configured API base without a trailing slash, or None if not local.
+
+    The one place that reads ``FLASK_API_BASE_URL`` for the owner lookup; the
+    Bob turn compares the client's own routes against this value (ADR D14).
+    """
+    base = os.environ.get("FLASK_API_BASE_URL", "http://flask-app:5000").rstrip("/")
+    return base if is_api_url(base) else None
+
+
+def lookup_chat_owner(chat_id: str, base: Optional[str] = None) -> Optional[str]:
     """The personality id that owns ``chat_id``.
+
+    ``base`` is a base already read by ``checked_api_base()``; a caller that
+    compares other routes with it passes it so the GET and the comparison use
+    one value even if the environment changes meanwhile (ADR D14). It is
+    checked again here. Without it the base is read now.
 
     Raises OwnerLookupFailed for every outcome that is not a confirmed owner:
     a foreign API address (nothing is sent), API away, error status, redirect,
@@ -130,8 +146,10 @@ def lookup_chat_owner(chat_id: str) -> Optional[str]:
     not proof that the chat is not Bob's). An unclear owner never reads as
     "not Bob".
     """
-    base = os.environ.get("FLASK_API_BASE_URL", "http://flask-app:5000").rstrip("/")
-    if not is_api_url(base):
+    if base is None:
+        base = checked_api_base()
+    base = base.rstrip("/") if isinstance(base, str) else None
+    if base is None or not is_api_url(base):
         raise OwnerLookupFailed("api_not_local")
     url = f"{base}/voice-assistant/chat/{quote(str(chat_id), safe='')}/owner"
     try:
