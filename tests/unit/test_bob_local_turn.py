@@ -52,45 +52,15 @@ from test_build_assistant import (  # noqa: F401 - fixtures are shared on purpos
     local_model,
     state,
 )
+from net_guard import only_loopback  # noqa: F401  (autouse guard)
 from test_build_assistant_lock import FakeAgent, EVA_ID
 
 QUESTION = "Welche Schraube gehört an Kopfschritt 3? SECRETTEXT"
 CHAT = "chat-7f3a-secret-id"
 LOCK_LIMIT_S = 2.0
-LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 
 
 # --- isolation ---------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def only_loopback(monkeypatch):
-    """Refuse every connection and name lookup that leaves this machine.
-
-    Violations are collected and asserted at the end of each test, so a code
-    path that swallows the exception cannot hide an outbound attempt.
-    """
-    violations = []
-    real_connect = socket.socket.connect
-    real_getaddrinfo = socket.getaddrinfo
-
-    def connect(self, address, *args, **kwargs):
-        host = address[0] if isinstance(address, tuple) else None
-        if self.family != socket.AF_UNIX and host not in LOOPBACK_NAMES:
-            violations.append(("connect", host))
-            raise OSError("outbound network is blocked in this test")
-        return real_connect(self, address, *args, **kwargs)
-
-    def getaddrinfo(host, *args, **kwargs):
-        if host not in LOOPBACK_NAMES:
-            violations.append(("lookup", host))
-            raise socket.gaierror("name lookup is blocked in this test")
-        return real_getaddrinfo(host, *args, **kwargs)
-
-    monkeypatch.setattr(socket.socket, "connect", connect)
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    yield violations
-    assert violations == [], f"outbound attempts: {violations}"
 
 
 @pytest.fixture(autouse=True)
@@ -1275,3 +1245,16 @@ def build_assistant_daemon_url():
     import os
 
     return os.environ["PIB_HERMES_DAEMON_URL"]
+
+
+def test_the_loopback_guard_is_active_in_this_module(only_loopback):
+    import socket
+
+    probe = socket.socket()
+    with pytest.raises(OSError):
+        probe.connect(("192.0.2.1", 9))
+    probe.close()
+    with pytest.raises(socket.gaierror):
+        socket.getaddrinfo("example.invalid", 80)
+    assert {kind for kind, _ in only_loopback} == {"connect", "lookup"}
+    only_loopback.clear()  # the attempts were deliberate; the end-of-test assert stays quiet

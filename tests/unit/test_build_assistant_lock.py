@@ -28,6 +28,7 @@ from pib_hermes_config import build_assistant, profile_dir_for
 from pib_hermes_config.build_assistant import BOB_ID, is_daemon_url, is_local_url
 from public_api_client import hermes_agent_client, hermes_daemon
 
+from net_guard import only_loopback  # noqa: F401  (autouse guard)
 from test_chat_hermes_routing import chat_module, chat_node  # noqa: F401
 
 EVA_ID = "11111111-1111-4111-8111-111111111111"
@@ -849,3 +850,16 @@ def test_chat_node_never_dispatches_for_bob(chat_module, chat_node, monkeypatch,
     ]
     assert all(call.kwargs == {"local_only": True} for call in lines)
     goal.succeed.assert_called_once()
+
+
+def test_the_loopback_guard_is_active_in_this_module(only_loopback):
+    import socket
+
+    probe = socket.socket()
+    with pytest.raises(OSError):
+        probe.connect(("192.0.2.1", 9))
+    probe.close()
+    with pytest.raises(socket.gaierror):
+        socket.getaddrinfo("example.invalid", 80)
+    assert {kind for kind, _ in only_loopback} == {"connect", "lookup"}
+    only_loopback.clear()  # the attempts were deliberate; the end-of-test assert stays quiet
