@@ -145,7 +145,8 @@ BUILD_TURN_URL = URL_PREFIX + "/build-assistant/turn"
 
 # Bob's chat id and text may only go to the device's own API (ADR D10). The
 # check is kept here (not imported) because this client must stay importable
-# without the Hermes packages; it mirrors build_assistant.is_api_url.
+# without the Hermes packages; it mirrors build_assistant.is_api_url, and the
+# tests run both over one URL table (ADR D14).
 _LOCAL_API_HOSTS = ("flask-app", "localhost", "127.0.0.1", "::1")
 _LOCAL_API_PORT = 5000
 
@@ -164,7 +165,9 @@ def _is_local_api(url: str) -> bool:
             and parts.port == _LOCAL_API_PORT
             and not parts.username
             and not parts.password
-            and parts.path in ("", "/")
+            and not parts.query
+            and not parts.fragment
+            and parts.path.rstrip("/") == ""
         )
     except ValueError:
         return False
@@ -260,7 +263,10 @@ def create_chat_message(
     message_content: str,
     is_user: bool,
     meta: Optional[dict] = None,
+    *,
+    local_only: bool = False,
 ) -> Tuple[bool, ChatMessage]:
+    """Store one chat line. ``local_only`` is Bob's checked, proxy-free transport."""
     payload: dict = {"isUser": is_user, "content": message_content}
     if meta is not None:
         payload["meta"] = meta
@@ -271,7 +277,7 @@ def create_chat_message(
         headers={"Content-Type": "application/json"},
         data=data,
     )
-    successful, chat_message_dto = send_request(request)
+    successful, chat_message_dto = send_request(request, local_only=local_only)
     if not successful or not isinstance(chat_message_dto, dict):
         return False, None
     return True, ChatMessage(chat_message_dto)

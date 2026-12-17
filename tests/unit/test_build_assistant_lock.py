@@ -221,11 +221,20 @@ def test_only_a_recognised_successful_answer_proves_the_policy(bob_profile, repl
     assert FakeAgent.executed == []
 
 
-@pytest.mark.parametrize("answer", ["OK", "ok.", "OK!", "Okay"])
+@pytest.mark.parametrize("answer", ["OK", "ok.", "OK!"])
 def test_a_model_that_answers_proves_the_policy(bob_profile, answer):
     FakeAgent.answer = answer
     hermes_daemon.check_bob_policy()
     assert len(FakeAgent.built) == 1
+
+
+@pytest.mark.parametrize("answer", ["Okay", "NOT OK", "Sure, OK", "OK, thanks"])
+def test_an_answer_that_is_more_than_the_word_does_not_prove_the_policy(
+    bob_profile, answer
+):
+    FakeAgent.answer = answer
+    with pytest.raises(hermes_daemon.BobRefused):
+        hermes_daemon.check_bob_policy()
 
 
 def test_a_plain_text_answer_with_ok_proves_the_policy(bob_profile):
@@ -469,6 +478,8 @@ class OwnerApi(BaseHTTPRequestHandler):
         "/voice-assistant/chat/broken/owner": (500, {}),
         "/voice-assistant/chat/odd/owner": (200, {"unexpected": 1}),
         "/voice-assistant/chat/moved/owner": (302, {}),
+        "/voice-assistant/chat/moved307/owner": (307, {}),
+        "/voice-assistant/chat/moved308/owner": (308, {}),
     }
     seen: list = []
 
@@ -476,7 +487,7 @@ class OwnerApi(BaseHTTPRequestHandler):
         OwnerApi.seen.append(self.path)
         status, body = self.replies.get(self.path, (404, {}))
         self.send_response(status)
-        if status == 302:
+        if status in (302, 307, 308):
             self.send_header("Location", "http://127.0.0.1:1/elsewhere")
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -506,7 +517,7 @@ def test_owner_lookup_reads_the_api_and_never_follows_or_guesses(monkeypatch):
         monkeypatch.setattr(real, "API_PORT", server.server_port)
         assert real.lookup_chat_owner("a") == EVA_ID
         # 404 (unknown chat, or an API without this route) confirms nothing.
-        for unclear in ("missing", "broken", "odd", "moved"):
+        for unclear in ("missing", "broken", "odd", "moved", "moved307", "moved308"):
             with pytest.raises(real.OwnerLookupFailed):
                 real.lookup_chat_owner(unclear)
         assert "/voice-assistant/chat/a/owner" in OwnerApi.seen
@@ -533,7 +544,7 @@ def test_enforce_turn_owner_with_a_real_api_confirms_only_a_real_owner(monkeypat
         real = fresh_policy_module()
         monkeypatch.setattr(real, "API_PORT", server.server_port)
         real.enforce_turn_owner("a", EVA_ID)  # a valid Eva chat still passes
-        for chat in ("missing", "broken", "odd", "moved"):
+        for chat in ("missing", "broken", "odd", "moved", "moved307", "moved308"):
             with pytest.raises(real.BobRefused):
                 real.enforce_turn_owner(chat, EVA_ID)
     finally:
@@ -596,12 +607,16 @@ def test_owner_lookup_sends_nothing_to_a_foreign_api_base(
     assert Recorder.hits == []
 
 
+@pytest.mark.parametrize("status", [307, 308])
 def test_owner_lookup_ignores_proxy_and_redirect_to_a_third_party(
-    monkeypatch, third_party
+    monkeypatch, third_party, status
 ):
+    sent = []
+
     class Hop(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
-            self.send_response(307)
+            sent.append(status)  # the code this hop really answers with
+            self.send_response(status)
             self.send_header(
                 "Location", f"http://127.0.0.1:{third_party.server_port}/x"
             )
@@ -620,6 +635,7 @@ def test_owner_lookup_ignores_proxy_and_redirect_to_a_third_party(
         monkeypatch.setattr(real, "API_PORT", hop.server_port)
         with pytest.raises(real.OwnerLookupFailed):
             real.lookup_chat_owner("c")
+        assert sent == [status]  # the hop was reached, with exactly this code
         assert Recorder.hits == []
     finally:
         hop.shutdown()
@@ -661,15 +677,18 @@ def test_bob_turn_client_sends_to_the_api_without_proxy_or_redirect(
     monkeypatch, third_party
 ):
     seen = []
+    sent = []
 
     class Api(BaseHTTPRequestHandler):
         mode = "ok"
+        status = 307  # the redirect code this handler really answers with
 
         def do_POST(self):  # noqa: N802
             seen.append(self.path)
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if Api.mode == "redirect":
-                self.send_response(307)
+                sent.append(Api.status)
+                self.send_response(Api.status)
                 self.send_header(
                     "Location", f"http://127.0.0.1:{third_party.server_port}/x"
                 )
@@ -696,7 +715,9 @@ def test_bob_turn_client_sends_to_the_api_without_proxy_or_redirect(
         assert client.build_assistant_turn("chat", "frage") == "Hallo"
         for status in (307, 308):
             Api.mode = "redirect"
+            Api.status = status
             assert client.build_assistant_turn("chat", "SECRET") is None
+        assert sent == [307, 308]  # each status was really sent, in turn
         assert Recorder.hits == []
         assert seen.count("/build-assistant/turn") == 3
     finally:
@@ -794,10 +815,11 @@ def test_profile_is_locked_whatever_the_caller_asks(monkeypatch):
 @pytest.mark.parametrize("reply", ["Antwort vom Server", None])
 def test_chat_node_never_dispatches_for_bob(chat_module, chat_node, monkeypatch, reply):
     client = chat_module.voice_assistant_client
-    personality = MagicMock(personality_id=BOB_ID)
-    monkeypatch.setattr(
-        client, "get_personality_from_chat", lambda _id: (True, personality)
-    )
+    # The owner decides the path (ADR D14); no other GET is needed for Bob.
+    monkeypatch.setattr(build_assistant, "lookup_chat_owner", lambda _id: BOB_ID)
+    reads = MagicMock()
+    monkeypatch.setattr(client, "get_personality_from_chat", reads)
+    chat_node.create_chat_message = MagicMock(return_value=True)
     monkeypatch.setattr(
         client, "build_assistant_turn", lambda _c, _t: reply, raising=False
     )
@@ -816,6 +838,11 @@ def test_chat_node_never_dispatches_for_bob(chat_module, chat_node, monkeypatch,
     chat_node._ensure_turn_trace_anchor = MagicMock()
     chat_node._execute_chat_turn(goal)
     assert hardware.mock_calls == []
-    stored = chat_node.create_chat_message.call_args_list[-1].args
-    assert stored[1] == (reply or "Bob ist gerade nicht verfügbar.")
+    reads.assert_not_called()
+    lines = chat_node.create_chat_message.call_args_list
+    assert [call.args[1] for call in lines] == [
+        "Bewege den Kopf",
+        reply or "Bob ist gerade nicht verfügbar.",
+    ]
+    assert all(call.kwargs == {"local_only": True} for call in lines)
     goal.succeed.assert_called_once()

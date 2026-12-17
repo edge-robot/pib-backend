@@ -86,6 +86,7 @@ def _fixed_route(url, hosts: tuple, port: int, paths: tuple) -> bool:
             and not parts.username
             and not parts.password
             and not parts.query
+            and not parts.fragment
             and parts.path.rstrip("/") in paths
         )
     except ValueError:
