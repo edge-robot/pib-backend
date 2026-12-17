@@ -82,6 +82,46 @@ def chat_owner_is_not_bob(monkeypatch: pytest.MonkeyPatch, chat_owner_id: str) -
     )
 
 
+#: Chat-turn modules whose tests mock ``get_personality_from_chat``; Eva's turn now
+#: reads chat and persona together (ADR D14), so they need the paired reader.
+_PERSONALITY_MOCK_MODULES = {
+    "test_chat_hermes_routing",
+    "test_chat_tool_capability_routing",
+    "test_chat_turn_cancel",
+}
+
+
+@pytest.fixture(autouse=True)
+def chat_and_personality_follows_personality_mock(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Let a mocked ``get_personality_from_chat`` also answer the paired reader.
+
+    The chat read back is the chat that was asked for, with the persona the mock
+    delivers; the real contradiction cases run over HTTP in test_bob_local_turn.
+    """
+    if request.module.__name__.split(".")[-1] not in _PERSONALITY_MOCK_MODULES:
+        return
+    import sys
+    from types import SimpleNamespace
+
+    vac = sys.modules.get("pib_api_client.voice_assistant_client")
+    if vac is None:
+        return
+
+    def paired(chat_id):
+        successful, personality = vac.get_personality_from_chat(chat_id)
+        if not successful or personality is None:
+            return False, None, None
+        chat = SimpleNamespace(
+            chatId=chat_id,
+            personality_id=getattr(personality, "personality_id", None),
+        )
+        return True, chat, personality
+
+    monkeypatch.setattr(vac, "get_chat_and_personality", paired, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def skip_account_live_model_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unlock must not call a provider model list. Pin tests call the function."""
