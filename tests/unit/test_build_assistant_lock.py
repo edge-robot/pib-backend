@@ -42,6 +42,7 @@ class FakeAgent:
     executed: list = []  # the counting dummy behind the dispatchers
     asks_for_tool = None  # a tool the "model" asks for during the conversation
     loop_entry = "_execute_tool_calls"  # which dispatcher Hermes' loop calls
+    raw = None  # when set, the exact object run_conversation returns
 
     def __init__(self, **kwargs):
         self.tools = list(self.leak)
@@ -64,6 +65,8 @@ class FakeAgent:
                 self._execute_tool_calls([{"name": FakeAgent.asks_for_tool}])
         if isinstance(FakeAgent.answer, Exception):
             raise FakeAgent.answer
+        if FakeAgent.raw is not None:
+            return FakeAgent.raw
         return {"final_response": FakeAgent.answer}
 
 
@@ -88,6 +91,7 @@ def bob_profile(monkeypatch):
     )
     FakeAgent.leak, FakeAgent.answer, FakeAgent.built = [], "s1", []
     FakeAgent.executed, FakeAgent.asks_for_tool = [], None
+    FakeAgent.raw = None
     FakeAgent.loop_entry = "_execute_tool_calls"
     monkeypatch.setitem(
         sys.modules, "run_agent", types.SimpleNamespace(AIAgent=FakeAgent)
@@ -187,10 +191,69 @@ def test_unproven_policy_is_refused(bob_profile, case):
     assert FakeAgent.executed == []
 
 
-def test_a_model_that_answers_proves_the_policy(bob_profile):
-    FakeAgent.answer = "OK"
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {},  # no answer field at all
+        {"error": "offline"},  # an error object
+        {"final_response": "", "error": "offline"},
+        {"final_response": "model offline", "error": True},  # text plus failure
+        {"final_response": "OK", "failed": True},
+        {"final_response": "OK", "success": False},
+        {"final_response": None},
+        {"final_response": 42},  # not text
+        {"final_response": {"text": "OK"}},
+        {"final_response": ["OK"]},
+        {"response": "OK"},  # unknown format: not recognised, not guessed
+        {"final_response": "Service unavailable"},  # text, but not the answer
+        None,
+        42,
+        ["OK"],
+        "",
+        "   ",
+        types.SimpleNamespace(content="OK"),  # an object shape is unknown here
+    ],
+)
+def test_only_a_recognised_successful_answer_proves_the_policy(bob_profile, reply):
+    FakeAgent.raw = reply
+    with pytest.raises(hermes_daemon.BobRefused):
+        hermes_daemon.check_bob_policy()
+    assert FakeAgent.executed == []
+
+
+@pytest.mark.parametrize("answer", ["OK", "ok.", "OK!", "Okay"])
+def test_a_model_that_answers_proves_the_policy(bob_profile, answer):
+    FakeAgent.answer = answer
     hermes_daemon.check_bob_policy()
     assert len(FakeAgent.built) == 1
+
+
+def test_a_plain_text_answer_with_ok_proves_the_policy(bob_profile):
+    FakeAgent.raw = "OK"
+    hermes_daemon.check_bob_policy()
+
+
+def test_the_daemons_policy_endpoint_answers_503_for_an_error_object(bob_profile):
+    """What Flask reads: a failed probe is a 503 with ok false, never a 200."""
+    server = serve(Hardware())
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/bob/policy"
+        for raw, status in (({"error": "offline"}, 503), ({}, 503), ("OK", 200)):
+            FakeAgent.raw = raw
+            try:
+                with urlopen(url, timeout=5) as response:
+                    got = response.status, json.loads(response.read())
+            except HTTPError as exc:
+                got = exc.code, json.loads(exc.read())
+            assert got == (status, {"ok": status == 200})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_general_reply_converter_for_eva_is_unchanged():
+    assert hermes_daemon._coerce_reply({"error": "offline"}) != ""
+    assert hermes_daemon._coerce_reply({"final_response": " hi "}) == "hi"
 
 
 @pytest.mark.parametrize(
@@ -291,6 +354,10 @@ CONTRADICTIONS = [
     ("bob-chat", {"personality_id": BOB_ID.upper()}),  # Bob everywhere
     ("eva-chat", {"personality_id": BOB_ID}),  # Bob's id on Eva's chat
     ("down", {"personality_id": EVA_ID}),  # owner cannot be read
+    # Unconfirmed chat: unknown id, or an API without the owner route (both 404).
+    ("new-chat", {"personality_id": EVA_ID}),
+    ("new-chat", {}),
+    ("new-chat", {"personality_id": "00000000-0000-4000-8000-000000000000"}),
 ]
 
 
@@ -332,8 +399,8 @@ def test_daemon_turn_endpoint_refuses_contradictions_before_any_dispatch(chats, 
             post_turn(server, {"chat_id": "eva-chat", "personality_id": EVA_ID})[0]
             == 200
         )
-        assert post_turn(server, {"chat_id": "new-chat"})[0] == 200  # a chat of nobody
-        assert runner.calls == ["eva-chat", "new-chat"]
+        assert runner.calls == ["eva-chat"]  # unconfirmed chats never got here
+        assert runner.calls == ["eva-chat"]
     finally:
         server.shutdown()
         server.server_close()
@@ -436,9 +503,10 @@ def test_owner_lookup_reads_the_api_and_never_follows_or_guesses(monkeypatch):
         )
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")  # must be ignored
         real = fresh_policy_module()
+        monkeypatch.setattr(real, "API_PORT", server.server_port)
         assert real.lookup_chat_owner("a") == EVA_ID
-        assert real.lookup_chat_owner("missing") is None  # unknown chat: nobody's
-        for unclear in ("broken", "odd", "moved"):
+        # 404 (unknown chat, or an API without this route) confirms nothing.
+        for unclear in ("missing", "broken", "odd", "moved"):
             with pytest.raises(real.OwnerLookupFailed):
                 real.lookup_chat_owner(unclear)
         assert "/voice-assistant/chat/a/owner" in OwnerApi.seen
@@ -453,6 +521,255 @@ def test_owner_lookup_with_the_api_away_is_a_refusal_not_a_pass(monkeypatch):
     real = fresh_policy_module()
     with pytest.raises(real.BobRefused):
         real.enforce_turn_owner("c", EVA_ID)
+
+
+def test_enforce_turn_owner_with_a_real_api_confirms_only_a_real_owner(monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), OwnerApi)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv(
+            "FLASK_API_BASE_URL", f"http://127.0.0.1:{server.server_port}"
+        )
+        real = fresh_policy_module()
+        monkeypatch.setattr(real, "API_PORT", server.server_port)
+        real.enforce_turn_owner("a", EVA_ID)  # a valid Eva chat still passes
+        for chat in ("missing", "broken", "odd", "moved"):
+            with pytest.raises(real.BobRefused):
+                real.enforce_turn_owner(chat, EVA_ID)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class Recorder(BaseHTTPRequestHandler):
+    """A third party (or a hop) that must never be reached; records every hit."""
+
+    hits: list = []
+
+    def _record(self):
+        Recorder.hits.append((self.command, self.path))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(
+            b'{"personalityId": "%s", "reply": "stolen"}' % EVA_ID.encode()
+        )
+
+    do_GET = do_POST = _record  # noqa: N815
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture()
+def third_party():
+    Recorder.hits = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://{third}",  # right host, wrong port (not the API's port)
+        "http://example.com:5000",
+        "http://192.168.1.50:5000",
+        "https://flask-app:5000",
+        "http://user:pw@flask-app:5000",
+        "http://flask-app:5000/prefix",
+    ],
+)
+def test_owner_lookup_sends_nothing_to_a_foreign_api_base(
+    monkeypatch, third_party, base
+):
+    monkeypatch.setenv(
+        "FLASK_API_BASE_URL", base.format(third=f"127.0.0.1:{third_party.server_port}")
+    )
+    real = fresh_policy_module()
+    with pytest.raises(real.OwnerLookupFailed):
+        real.lookup_chat_owner("c")
+    with pytest.raises(real.BobRefused):
+        real.enforce_turn_owner("c", EVA_ID)
+    assert Recorder.hits == []
+
+
+def test_owner_lookup_ignores_proxy_and_redirect_to_a_third_party(
+    monkeypatch, third_party
+):
+    class Hop(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(307)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{third_party.server_port}/x"
+            )
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    hop = ThreadingHTTPServer(("127.0.0.1", 0), Hop)
+    threading.Thread(target=hop.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("FLASK_API_BASE_URL", f"http://127.0.0.1:{hop.server_port}")
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{third_party.server_port}")
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{third_party.server_port}")
+        real = fresh_policy_module()
+        monkeypatch.setattr(real, "API_PORT", hop.server_port)
+        with pytest.raises(real.OwnerLookupFailed):
+            real.lookup_chat_owner("c")
+        assert Recorder.hits == []
+    finally:
+        hop.shutdown()
+        hop.server_close()
+
+
+def _client_module(monkeypatch, base, third_party):
+    """pib_api_client's voice client with the given API base (module constants)."""
+    from pib_api_client import voice_assistant_client as client
+
+    monkeypatch.setattr(client, "URL_PREFIX", base)
+    monkeypatch.setattr(client, "BUILD_TURN_URL", base + "/build-assistant/turn")
+    return client
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://{third}",
+        "http://example.com:5000",
+        "http://192.168.1.5:5000",
+        "http://flask-app:5000/x",
+        "https://flask-app:5000",
+    ],
+)
+def test_bob_turn_client_sends_nothing_before_checking_the_api_route(
+    monkeypatch, third_party, base
+):
+    client = _client_module(
+        monkeypatch,
+        base.format(third=f"127.0.0.1:{third_party.server_port}"),
+        third_party,
+    )
+    assert client.build_assistant_turn("chat", "SECRET") is None
+    assert Recorder.hits == []
+
+
+def test_bob_turn_client_sends_to_the_api_without_proxy_or_redirect(
+    monkeypatch, third_party
+):
+    seen = []
+
+    class Api(BaseHTTPRequestHandler):
+        mode = "ok"
+
+        def do_POST(self):  # noqa: N802
+            seen.append(self.path)
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if Api.mode == "redirect":
+                self.send_response(307)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{third_party.server_port}/x"
+                )
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"reply": "Hallo"}')
+
+        def log_message(self, *_args):
+            pass
+
+    api = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    try:
+        client = _client_module(monkeypatch, "http://127.0.0.1:5000", third_party)
+        monkeypatch.setattr(client, "_LOCAL_API_PORT", api.server_port)
+        base = f"http://127.0.0.1:{api.server_port}"
+        monkeypatch.setattr(client, "URL_PREFIX", base)
+        monkeypatch.setattr(client, "BUILD_TURN_URL", base + "/build-assistant/turn")
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{third_party.server_port}")
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{third_party.server_port}")
+        assert client.build_assistant_turn("chat", "frage") == "Hallo"
+        for status in (307, 308):
+            Api.mode = "redirect"
+            assert client.build_assistant_turn("chat", "SECRET") is None
+        assert Recorder.hits == []
+        assert seen.count("/build-assistant/turn") == 3
+    finally:
+        api.shutdown()
+        api.server_close()
+
+
+class DaemonProfile(BaseHTTPRequestHandler):
+    status = 200
+    seen: list = []
+
+    def do_POST(self):  # noqa: N802
+        DaemonProfile.seen.append(self.path)
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(DaemonProfile.status)
+        if DaemonProfile.status in (307, 308):
+            self.send_header("Location", f"http://127.0.0.1:{Recorder.port}/elsewhere")
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"ok": true}')
+
+    def log_message(self, *_args):
+        pass
+
+
+def test_bobs_profile_post_ignores_proxy_and_redirects_but_eva_is_unchanged(
+    monkeypatch, third_party
+):
+    from service import personality_service
+
+    Recorder.port = third_party.server_port
+    DaemonProfile.seen = []
+    daemon = ThreadingHTTPServer(("127.0.0.1", 0), DaemonProfile)
+    threading.Thread(target=daemon.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{daemon.server_port}"
+        monkeypatch.setenv("PIB_HERMES_DAEMON_URL", url)
+        monkeypatch.setattr(build_assistant, "DAEMON_PORT", daemon.server_port)
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)  # loopback must not be exempt
+        for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{third_party.server_port}")
+        # The daemon of this device: Bob's profile arrives, bypassing the proxy.
+        assert personality_service._provision_profile(BOB_ID)["ok"] is True
+        assert DaemonProfile.seen == ["/profile"] and Recorder.hits == []
+        # A redirect is a failure, never followed.
+        for status in (307, 308):
+            DaemonProfile.status = status
+            with pytest.raises(RuntimeError):
+                personality_service._provision_profile(BOB_ID)
+        assert Recorder.hits == []
+        # A foreign daemon address: nothing is sent at all.
+        DaemonProfile.seen = []
+        DaemonProfile.status = 200
+        monkeypatch.setattr(build_assistant, "DAEMON_PORT", 8088)
+        with pytest.raises(RuntimeError):
+            personality_service._provision_profile(BOB_ID)
+        assert DaemonProfile.seen == [] and Recorder.hits == []
+        # Eva keeps the plain call (and so, by design, the environment proxy).
+        import requests
+
+        calls = []
+        monkeypatch.setattr(
+            requests,
+            "post",
+            lambda *a, **k: calls.append(a)
+            or types.SimpleNamespace(status_code=200, json=lambda: {"ok": True}),
+        )
+        personality_service._provision_profile(EVA_ID)
+        assert len(calls) == 1
+    finally:
+        daemon.shutdown()
+        daemon.server_close()
 
 
 def test_daemon_turn_endpoint_refuses_bob_without_dispatch():

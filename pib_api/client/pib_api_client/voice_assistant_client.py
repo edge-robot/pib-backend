@@ -1,4 +1,6 @@
 import json
+import urllib.request
+from urllib.parse import urlparse
 from typing import Any, Optional, Tuple, List
 from urllib.request import Request, urlopen
 
@@ -141,17 +143,50 @@ def get_default_provider() -> Tuple[bool, AssistantModel]:
 
 BUILD_TURN_URL = URL_PREFIX + "/build-assistant/turn"
 
+# Bob's chat id and text may only go to the device's own API (ADR D10). The
+# check is kept here (not imported) because this client must stay importable
+# without the Hermes packages; it mirrors build_assistant.is_api_url.
+_LOCAL_API_HOSTS = ("flask-app", "localhost", "127.0.0.1", "::1")
+_LOCAL_API_PORT = 5000
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def _is_local_api(url: str) -> bool:
+    try:
+        parts = urlparse(url)
+        return (
+            parts.scheme == "http"
+            and (parts.hostname or "").lower() in _LOCAL_API_HOSTS
+            and parts.port == _LOCAL_API_PORT
+            and not parts.username
+            and not parts.password
+            and parts.path in ("", "/")
+        )
+    except ValueError:
+        return False
+
 
 def build_assistant_turn(chat_id: str, text: str) -> Optional[str]:
-    """Bob's server-side reply to one message, or None when it is unavailable."""
+    """Bob's server-side reply to one message, or None when it is unavailable.
+
+    Nothing is sent unless FLASK_API_BASE_URL is the device's own API; the
+    request ignores proxy settings and never follows a redirect.
+    """
+    if not _is_local_api(URL_PREFIX):
+        return None
     request = Request(
         BUILD_TURN_URL,
         method="POST",
         headers={"Content-Type": "application/json"},
         data=json.dumps({"chatId": chat_id, "text": text}).encode("utf-8"),
     )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with urlopen(request, timeout=180) as response:
+        with opener.open(request, timeout=180) as response:
             reply = json.loads(response.read().decode("utf-8")).get("reply")
     except Exception:  # noqa: BLE001 - the chat shows "unavailable"
         return None

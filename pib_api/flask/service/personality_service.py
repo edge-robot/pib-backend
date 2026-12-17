@@ -19,7 +19,7 @@ from pib_hermes_config import (
     build_default_soul_text,
     strip_mcp_tools_soul_section,
 )
-from pib_hermes_config.build_assistant import is_bob, log_refusal
+from pib_hermes_config.build_assistant import is_bob, is_daemon_url, log_refusal
 from pib_hermes_config.channel import (
     CHANNEL_DIRECT,
     CHANNEL_SMART,
@@ -127,7 +127,19 @@ def _provision_profile(
 
     url = _daemon_profile_url().rstrip("/") + DAEMON_PROFILE_PATH
     try:
-        response = requests.post(url, json=payload, timeout=timeout)
+        if is_bob(personality_id):
+            # Bob's profile carries his model route: only the device's own
+            # daemon, no environment proxy, no redirect (ADR D10). Eva keeps
+            # the plain call.
+            if not is_daemon_url(_daemon_profile_url()):
+                raise RuntimeError("Hermes daemon address is not this device's own")
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    url, json=payload, timeout=timeout, allow_redirects=False
+                )
+        else:
+            response = requests.post(url, json=payload, timeout=timeout)
     except requests.exceptions.RequestException as exc:
         raise RuntimeError(
             f"Hermes profile daemon is unreachable at {url}: {exc}"

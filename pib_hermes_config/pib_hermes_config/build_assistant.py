@@ -40,6 +40,10 @@ MODEL_HOSTS = ("localhost", "127.0.0.1", "::1", "host.docker.internal")
 MODEL_PORT = 11434
 DAEMON_HOSTS = ("hermes-daemon", "localhost", "127.0.0.1", "::1")
 DAEMON_PORT = 8088
+#: The device's own Flask API (compose name, fixed port). Owner lookups and the
+#: Bob turn send chat ids and text there, so they go nowhere else.
+API_HOSTS = ("flask-app", "localhost", "127.0.0.1", "::1")
+API_PORT = 5000
 
 _LOGGER = logging.getLogger("pib.build_assistant")
 
@@ -98,6 +102,11 @@ def is_daemon_url(url) -> bool:
     return _fixed_route(url, DAEMON_HOSTS, DAEMON_PORT, ("",))
 
 
+def is_api_url(url) -> bool:
+    """True only for the device's own Flask API (compose name, API port)."""
+    return _fixed_route(url, API_HOSTS, API_PORT, ("",))
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
         return None
@@ -113,19 +122,22 @@ class OwnerLookupFailed(Exception):
 
 
 def lookup_chat_owner(chat_id: str) -> Optional[str]:
-    """The personality id that owns ``chat_id``, or None for an unknown chat.
+    """The personality id that owns ``chat_id``.
 
-    Raises OwnerLookupFailed for every other outcome (API away, error status,
-    redirect, bad document): an unclear owner must never read as "not Bob".
+    Raises OwnerLookupFailed for every outcome that is not a confirmed owner:
+    a foreign API address (nothing is sent), API away, error status, redirect,
+    bad document, and 404 (an unknown chat, or an API without this route, is
+    not proof that the chat is not Bob's). An unclear owner never reads as
+    "not Bob".
     """
     base = os.environ.get("FLASK_API_BASE_URL", "http://flask-app:5000").rstrip("/")
+    if not is_api_url(base):
+        raise OwnerLookupFailed("api_not_local")
     url = f"{base}/voice-assistant/chat/{quote(str(chat_id), safe='')}/owner"
     try:
         with local_opener().open(url, timeout=3) as response:
             owner = json.loads(response.read().decode("utf-8")).get("personalityId")
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return None
         raise OwnerLookupFailed(str(exc.code)) from exc
     except (OSError, ValueError, AttributeError) as exc:
         raise OwnerLookupFailed(type(exc).__name__) from exc
@@ -137,7 +149,7 @@ def lookup_chat_owner(chat_id: str) -> Optional[str]:
 def enforce_turn_owner(
     chat_id,
     personality_id,
-    lookup: Optional[Callable[[str], Optional[str]]] = None,
+    lookup: Optional[Callable[[str], str]] = None,
 ) -> None:
     """Raise BobRefused unless this agent turn may run (ADR D10).
 
@@ -156,6 +168,10 @@ def enforce_turn_owner(
     except Exception:  # noqa: BLE001 - any doubt about the owner means closed
         log_refusal("agent_turn", "owner_unverified")
         raise BobRefused() from None
+    if not isinstance(owner, str) or not owner.strip():
+        # Only a confirmed owner opens the agent path (no "nobody's chat").
+        log_refusal("agent_turn", "owner_unverified")
+        raise BobRefused()
     if is_bob(owner):
         log_refusal(
             "agent_turn",

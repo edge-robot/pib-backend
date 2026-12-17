@@ -62,12 +62,16 @@ def local_ollama_absent(monkeypatch: pytest.MonkeyPatch) -> None:
 def chat_owner_is_not_bob(monkeypatch: pytest.MonkeyPatch) -> None:
     """Agent turns read the chat's owner from the API (ADR D10); never the network here.
 
-    Without a chat owner of its own, a test's chat is nobody's: not Bob's.
-    Tests of the owner binding replace this lookup.
+    Only a confirmed owner opens the agent path, so the generic stub confirms an
+    ordinary (not Bob's) owner. Tests of the owner binding replace this lookup.
     """
     from pib_hermes_config import build_assistant
 
-    monkeypatch.setattr(build_assistant, "lookup_chat_owner", lambda _chat_id: None)
+    monkeypatch.setattr(
+        build_assistant,
+        "lookup_chat_owner",
+        lambda _chat_id: "22222222-2222-4222-8222-222222222222",
+    )
 
 
 @pytest.fixture(autouse=True)

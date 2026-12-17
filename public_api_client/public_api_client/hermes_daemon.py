@@ -819,16 +819,18 @@ _DISPATCHERS = ("_execute_tool_calls", "_invoke_tool")
 def check_bob_policy() -> None:
     """Raise BobRefused unless a tool-free local agent really answers right now.
 
-    Building the agent proves the tool list, not the model: the probe asks one
-    short question and needs a non-empty text back from the local model.
+    Building the agent proves the tool list, not the model: the probe asks for
+    the word OK and accepts only a recognised, successful text answer that
+    contains it. Error objects, empty or unknown shapes and non-text values
+    are "not answering" (the general ``_coerce_reply`` stays as it is for Eva).
     """
     from pib_hermes_config import profile_dir_for
 
     with hermes_home_scope(profile_dir_for(BOB_ID)):
         agent = _toolless_bob_agent()
         try:
-            answer = _coerce_reply(
-                agent.run_conversation(user_message="Reply with the single word OK.")
+            reply = agent.run_conversation(
+                user_message="Reply with the single word OK."
             )
         except BobRefused:
             raise
@@ -837,9 +839,29 @@ def check_bob_policy() -> None:
             raise BobRefused() from None
         finally:
             _close_agent(agent)
-    if not answer.strip():
+    if not _is_probe_success(reply):
         log_refusal("bob_agent", "model_not_answering")
         raise BobRefused()
+
+
+_PROBE_OK = re.compile(r"\bok(ay)?\b", re.IGNORECASE)
+
+
+def _is_probe_success(reply: object) -> bool:
+    """True only for a known success shape whose text contains the word OK.
+
+    Known shapes: a plain string, or a turn result dict whose
+    ``final_response`` is a string and which carries no error or failure flag.
+    """
+    if isinstance(reply, dict):
+        if reply.get("error") or reply.get("failed") is True:
+            return False
+        if reply.get("success") is False or reply.get("completed") is False:
+            return False
+        text = reply.get("final_response")
+    else:
+        text = reply
+    return isinstance(text, str) and bool(_PROBE_OK.search(text))
 
 
 MAX_CANDIDATES = 3
