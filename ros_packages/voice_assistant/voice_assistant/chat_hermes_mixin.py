@@ -8,6 +8,8 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from queue import Empty, Queue
 from typing import Any, Optional
 
+from pib_hermes_config import build_assistant as _policy
+from pib_hermes_config.build_assistant import is_bob, log_refusal
 from pib_hermes_config.local_model import iter_reply
 from pib_hermes_config.channel import direct_system_prompt
 from pib_hermes_config.turn_taking import next_speech_delta, speech_result_tail
@@ -29,6 +31,51 @@ def _chat():
     import voice_assistant.chat as mod
 
     return mod
+
+
+#: What the builder reads when a turn is stopped before anything is stored.
+_CLOSED_REASONS = {
+    "question_empty": (
+        "Die Frage an Bob ist leer. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
+    "owner_unverified": (
+        "Der Chat konnte nicht eindeutig zugeordnet werden. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
+    "chat_unresolved": (
+        "Der Chat konnte nicht gelesen werden. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
+    "owner_mismatch": (
+        "Besitzer und Profil des Chats passen nicht zusammen. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
+    "chat_mismatch": (
+        "Der gelesene Chat ist nicht der angefragte. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
+    "target_not_local": (
+        "Die lokale API-Adresse ist nicht eindeutig. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
+    "question_not_stored": (
+        "Die Frage konnte nicht lokal gespeichert werden. Bob antwortet nicht."
+    ),
+    "reply_not_stored": (
+        "Bobs Antwort konnte nicht lokal gespeichert werden und wurde verworfen."
+    ),
+}
+
+
+def _same_id(left, right) -> bool:
+    """Both are non-empty strings naming the same id (case and padding ignored)."""
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and bool(left.strip())
+        and left.strip().lower() == right.strip().lower()
+    )
 
 
 class ChatHermesMixin:
@@ -724,6 +771,74 @@ class ChatHermesMixin:
             ),
         )
 
+    def _abort_turn_closed(self, goal_handle, reason: str):
+        """Stop a turn before anything was stored or dispatched (ADR D14).
+
+        The log line carries time, an operation id and a reason code only: no
+        chat id, text or raw error. The result text names the reason for the
+        builder in plain words.
+        """
+        log_refusal("chat_turn", reason)
+        goal_handle.abort()
+        result = _chat().Chat.Result()
+        result.text = _CLOSED_REASONS.get(reason, _CLOSED_REASONS["owner_unverified"])
+        return result
+
+    def _finish_build_assistant_turn(self, goal_handle, chat_id: str, content: str):
+        """Store and return the reply the API rendered for Bob. No model, no tool."""
+        if goal_handle.is_cancel_requested:
+            self._finish_cancelled_turn(chat_id, goal_handle)
+            return _chat().Chat.Result()
+        reply = _chat().voice_assistant_client.build_assistant_turn(chat_id, content)
+        reply = reply or "Bob ist gerade nicht verfügbar."
+        # Bob's answer goes only over the checked local transport. A failed
+        # write is no success: the builder must not see an answer that was lost.
+        if not self.create_chat_message(
+            chat_id, reply, False, False, True, local_only=True
+        ):
+            return self._abort_turn_closed(goal_handle, "reply_not_stored")
+        if self._turn_trace_turn_id:
+            self._emit_turn_state(self._turn_trace_turn_id, STATE_COMPLETED, chat_id)
+        goal_handle.succeed()
+        result = _chat().Chat.Result()
+        result.text = reply
+        result.text_type = _chat().Chat.Goal.TEXT_TYPE_SENTENCE
+        return result
+
+    def _bob_routes_are_the_checked_base(self, base: Optional[str]) -> bool:
+        """True when the base used for the owner GET is also every Bob route.
+
+        ``base`` is the value the owner lookup actually used (read once in
+        ``_resolve_chat_owner``). The client binds its URLs at import, so two
+        different but individually allowed bases, or an old path prefix, would
+        pass a host check and still send the first POST elsewhere (ADR D14).
+        """
+        try:
+            return base is not None and _chat().voice_assistant_client.routes_match(
+                base
+            )
+        except Exception:  # noqa: BLE001 - any doubt means closed
+            return False
+
+    def _resolve_chat_owner(self, chat_id: str):
+        """``(owner, base)`` from the local API, or ``(None, None)``.
+
+        Runs before anything is written and outside ``voice_assistant_client_lock``
+        (a plain Lock: the later write takes it itself). The base is read once
+        here and handed to the lookup, so the owner answer and the later route
+        comparison cannot come from two different environment readings. The
+        lookup uses the verified local opener, so a foreign base, a proxy or a
+        redirect gives no owner. The caller's idea of the owner is never used.
+        """
+        try:
+            base = _policy.checked_api_base()
+            owner = _policy.lookup_chat_owner(str(chat_id), base=base)
+        except Exception:  # noqa: BLE001 - any doubt about the owner means closed
+            return None, None
+        if not isinstance(owner, str) or not owner.strip():
+            return None, None
+        return owner, base
+
     def _execute_chat_turn(self, goal_handle: ServerGoalHandle):
         t0 = _chat().time.monotonic()
         self._ensure_turn_trace_anchor(t0)
@@ -740,9 +855,57 @@ class ChatHermesMixin:
         if turn_id:
             self._emit_turn_state(turn_id, STATE_RUNNING, chat_id)
 
-        self.get_logger().info(
-            f"[PERF_TRACE] ROS_SERVICE_RECV chat={chat_id} elapsed_ms=0.00"
-        )
+        # No chat id here: this line is written before the owner is confirmed,
+        # so it would reach the log even for a turn that is refused (ADR D10).
+        self.get_logger().info("[PERF_TRACE] ROS_SERVICE_RECV elapsed_ms=0.00")
+
+        # Who owns this chat is settled first, from the local API, before any
+        # line is written or any GET that routes the turn (ADR D14). Unclear
+        # means closed: nothing is stored, nothing is dispatched.
+        owner, owner_base = self._resolve_chat_owner(chat_id)
+        if owner is None:
+            return self._abort_turn_closed(goal_handle, "owner_unverified")
+        if is_bob(owner):
+            # The owner is the authority: no further GET is needed to route
+            # Bob, and both of his lines go over the checked local transport.
+            # One checked base serves the whole turn: the owner lookup and every
+            # route the writes and the turn will use must be that same base
+            # (ADR D14), settled before the first POST.
+            if not self._bob_routes_are_the_checked_base(owner_base):
+                return self._abort_turn_closed(goal_handle, "target_not_local")
+            # A question that was never typed has nothing to store; the turn
+            # must not start and answer alone (chat.py reports "" as success).
+            if not str(content or "").strip():
+                return self._abort_turn_closed(goal_handle, "question_empty")
+            if not self.create_chat_message(
+                chat_id, content, True, False, True, local_only=True
+            ):
+                return self._abort_turn_closed(goal_handle, "question_not_stored")
+            return self._finish_build_assistant_turn(goal_handle, chat_id, content)
+
+        # Eva: her regular transport, but the personality is read and matched
+        # with the owner before her user line is written, so a contradiction
+        # leaves no trace.
+        with self.voice_assistant_client_lock:
+            successful, chat, personality = (
+                _chat().voice_assistant_client.get_chat_and_personality(chat_id)
+            )
+        if not successful or chat is None or personality is None:
+            return self._abort_turn_closed(goal_handle, "chat_unresolved")
+        # Four ids must agree before anything is written: the chat asked for
+        # and the chat read, and the owner, the chat's persona and the persona
+        # delivered. Anything else is a contradiction, not a guess.
+        if not _same_id(getattr(chat, "chatId", None), chat_id):
+            return self._abort_turn_closed(goal_handle, "chat_mismatch")
+        personality_id = getattr(personality, "personality_id", None)
+        chat_persona = getattr(chat, "personality_id", None)
+        if (
+            not isinstance(personality_id, str)
+            or is_bob(personality_id)
+            or not _same_id(chat_persona, owner)
+            or not _same_id(personality_id, chat_persona)
+        ):
+            return self._abort_turn_closed(goal_handle, "owner_mismatch")
 
         # Create the user message (first chunk) via Action path helper. This
         # write also sets last_pib_message_id, so it has to land before the
@@ -752,23 +915,6 @@ class ChatHermesMixin:
         # Turn toward the detected speaker before any answer, including the
         # degraded-mode sentence. The stored user line stays the words they said.
         plan = self._attention_plan()
-
-        # Get personality (also sets how much history to include)
-        with self.voice_assistant_client_lock:
-            successful, personality = (
-                _chat().voice_assistant_client.get_personality_from_chat(chat_id)
-            )
-        if not successful or personality is None:
-            personality_id = getattr(personality, "personality_id", None)
-            if personality_id:
-                self.get_logger().error(
-                    f"chat could not be resolved chat={chat_id} "
-                    f"personality={personality_id}"
-                )
-            else:
-                self.get_logger().error(f"chat could not be resolved chat={chat_id}")
-            goal_handle.abort()
-            return _chat().Chat.Result()
         self.history_length = personality.message_history
         description = personality_system_prompt(
             soul_text=getattr(personality, "description", None),

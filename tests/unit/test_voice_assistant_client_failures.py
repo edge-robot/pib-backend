@@ -35,7 +35,7 @@ def _http_error(status: int = 400, body: str = "bad request") -> HTTPError:
 
 
 def test_create_chat_message_returns_false_none_when_send_request_fails(monkeypatch):
-    monkeypatch.setattr(vac, "send_request", lambda _req: (False, None))
+    monkeypatch.setattr(vac, "send_request", lambda _req, **_kw: (False, None))
 
     successful, message = vac.create_chat_message("chat-1", "hello", True)
 
@@ -55,7 +55,7 @@ def test_update_chat_message_returns_false_none_when_send_request_fails(monkeypa
 def test_create_chat_message_returns_false_none_when_payload_is_not_a_dict(
     monkeypatch,
 ):
-    monkeypatch.setattr(vac, "send_request", lambda _req: (True, None))
+    monkeypatch.setattr(vac, "send_request", lambda _req, **_kw: (True, None))
 
     successful, message = vac.create_chat_message("chat-1", "hello", False)
 

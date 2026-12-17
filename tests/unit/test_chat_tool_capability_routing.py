@@ -194,6 +194,12 @@ def _install_ros_stubs() -> None:
         pvc.chat_completion = MagicMock()
 
 
+@pytest.fixture()
+def chat_owner_id():
+    """The chats of this module belong to the personality its tests build."""
+    return "pers-tools"
+
+
 @pytest.fixture(scope="module")
 def chat_module():
     client_prefixes = ("pib_api_client", "public_api_client.public_voice_client")

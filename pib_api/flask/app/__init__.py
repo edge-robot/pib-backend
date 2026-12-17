@@ -4,6 +4,7 @@ from controller import (
     key_store_controller,
     provider_controller,
     bricklet_controller,
+    build_assistant_controller,
     camera_controller,
     chat_controller,
     controller_controller,
@@ -137,4 +138,9 @@ app.register_blueprint(
     capability_controller.bp,
     url_prefix="/api/v1/capabilities",
     name="capabilities_api_v1",
+)
+app.register_blueprint(
+    build_assistant_controller.bp,
+    url_prefix="/build-assistant",
+    name="build_assistant",
 )

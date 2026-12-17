@@ -586,3 +586,15 @@ def test_wake_word_standby_waits_for_hey_pib_and_runs_wake_up_and_go_sleep_progr
     assert node.state.turned_on is True
     assert node._waiting_for_wake_word is True
     assert node._dialog_active is False
+
+
+def test_voice_never_turns_on_for_bob(assistant_node):
+    """Bob is text only: live and voice sessions carry robot tools (ADR D10)."""
+    from pib_hermes_config.build_assistant import BOB_ID
+
+    node = assistant_node
+    node.personality.personality_id = BOB_ID
+
+    assert node.update_state(True, "chat-a") is False
+    assert node.state.turned_on is False
+    node.record_audio.assert_not_called()

@@ -6,6 +6,7 @@ import threading
 from typing import Any, Callable, Optional
 
 from datatypes.msg import ChatIsListening
+from pib_hermes_config.build_assistant import is_bob, log_refusal
 from pib_hermes_config.live_session import (
     VOICE_MODE_LIVE,
     channel_turn_on_allowed,
@@ -561,6 +562,10 @@ class AssistantTurnCallbacksMixin:
         )
         if not is_success or pers is None:
             self.get_logger().error(f"no personality with chat id {effective_chat_id}")
+            return False
+        if is_bob(pers.personality_id):
+            # Text only: live and voice sessions carry robot tools.
+            log_refusal("voice_activation", "text_only_personality")
             return False
 
         holder_id = (

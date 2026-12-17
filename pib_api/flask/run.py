@@ -6,6 +6,7 @@ from werkzeug.exceptions import MethodNotAllowed, UnprocessableEntity
 from app.app import app, db
 from controller import error_handler
 from service import motor_service, pose_service, program_service
+from service.personality_service import ProtectedPersonalityError
 from service.smart_home_service import SmartHomeValidationError
 
 app.register_error_handler(ValidationError, error_handler.handle_bad_request_error)
@@ -34,6 +35,9 @@ app.register_error_handler(
 )
 # A refused workspace is the caller's to fix and it is not a conflict, so it shares the
 # 400-with-the-reason handler rather than getting an identical one of its own.
+app.register_error_handler(
+    ProtectedPersonalityError, error_handler.handle_conflict_error
+)
 app.register_error_handler(
     program_service.ProgramCompilationError, error_handler.handle_invalid_request_error
 )

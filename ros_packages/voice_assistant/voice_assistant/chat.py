@@ -386,10 +386,17 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
         update_database: bool,
         *,
         accumulated: bool = False,
-    ) -> None:
+        local_only: bool = False,
+    ) -> bool:
         """
         Writes a new chat-message (or updates the last one) to PIB DB,
         and publishes it on the 'chat_messages' topic.
+
+        Returns False when a write that was asked for did not land, so a caller
+        that must not go on without it (Bob's turn, ADR D14) can stop. Other
+        callers ignore the value. ``local_only=True`` sends the CREATE through
+        the checked, proxy-free, redirect-free transport (Bob only); the lock is
+        taken here once and never held by the caller (it is not reentrant).
 
         - When update_message=False → CREATE new message in PIB (records message_id)
         - When update_message=True  → UPDATE existing PIB message_id with concatenated content
@@ -397,7 +404,7 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
         - accumulated=True → ``text`` is the full assistant answer so far (streaming turns)
         """
         if text == "":
-            return
+            return True
 
         with self.voice_assistant_client_lock:
             if update_message:
@@ -421,7 +428,7 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
                                 f"chat={chat_id} chars={len(text)} "
                                 f"message_id={self.last_pib_message_id} user={is_user}"
                             )
-                            return
+                            return False
                 else:
                     # concatenate locally ONLY
                     if accumulated:
@@ -435,7 +442,17 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
                     text,
                     is_user,
                     meta=None if is_user else self._turn_meta(),
+                    **({"local_only": True} if local_only else {}),
                 )
+                if local_only and (not successful or chat_message is None):
+                    # Bob: nothing is shown as written that was not, and the
+                    # caller stops the turn. No chat id or text in the log.
+                    self.get_logger().error(
+                        "unable to create chat message locally "
+                        f"user={is_user} reason=local_write_failed"
+                    )
+                    self.last_pib_message_id = None
+                    return False
                 if not successful or chat_message is None:
                     self.get_logger().error(
                         "unable to create chat message: "
@@ -449,7 +466,7 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
                         self.last_pib_message_id = None
                         self.message_content = text
                     else:
-                        return
+                        return False
                 else:
                     self.last_pib_message_id = chat_message.message_id
                     self.message_content = text
@@ -463,6 +480,7 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
             is_user=is_user,
             message_id=self.last_pib_message_id,
         )
+        return True
 
     # ---------- NEW: Service handler for AudioLoop streaming (stateless) ----------
 

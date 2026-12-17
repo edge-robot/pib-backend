@@ -1,7 +1,10 @@
 import json
+import urllib.request
+from urllib.parse import urlparse
 from typing import Any, Optional, Tuple, List
 from urllib.request import Request, urlopen
 
+import pib_api_client
 from pib_api_client import send_request, URL_PREFIX
 
 ASSISTANT_MODEL_URL = URL_PREFIX + "/assistant-model/%s"
@@ -139,6 +142,78 @@ def get_default_provider() -> Tuple[bool, AssistantModel]:
     return True, AssistantModel(provider_dto)
 
 
+BUILD_TURN_URL = URL_PREFIX + "/build-assistant/turn"
+
+# Bob's chat id and text may only go to the device's own API (ADR D10). The
+# check is kept here (not imported) because this client must stay importable
+# without the Hermes packages; it mirrors build_assistant.is_api_url, and the
+# tests run both over one URL table (ADR D14).
+_LOCAL_API_HOSTS = ("flask-app", "localhost", "127.0.0.1", "::1")
+_LOCAL_API_PORT = 5000
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def _is_local_api(url: str) -> bool:
+    try:
+        parts = urlparse(url)
+        return (
+            parts.scheme == "http"
+            and (parts.hostname or "").lower() in _LOCAL_API_HOSTS
+            and parts.port == _LOCAL_API_PORT
+            and not parts.username
+            and not parts.password
+            and not parts.query
+            and not parts.fragment
+            and parts.path.rstrip("/") == ""
+        )
+    except ValueError:
+        return False
+
+
+def routes_match(base: str) -> bool:
+    """True when every route of Bob's turn is exactly ``base`` plus its fixed path.
+
+    ``base`` is the checked local API base (no trailing slash). The client's
+    URLs are bound at import and the owner lookup reads the environment per
+    call, so they can differ; two individually allowed bases or an old path
+    prefix must not reach the first POST (ADR D14). Compared as whole strings.
+    """
+    return (
+        _is_local_api(base)
+        and URL_PREFIX.rstrip("/") == base
+        and pib_api_client.URL_PREFIX.rstrip("/") == base
+        and CHAT_MESSAGES_URL == base + "/voice-assistant/chat/%s/messages"
+        and BUILD_TURN_URL == base + "/build-assistant/turn"
+    )
+
+
+def build_assistant_turn(chat_id: str, text: str) -> Optional[str]:
+    """Bob's server-side reply to one message, or None when it is unavailable.
+
+    Nothing is sent unless FLASK_API_BASE_URL is the device's own API; the
+    request ignores proxy settings and never follows a redirect.
+    """
+    if not _is_local_api(URL_PREFIX):
+        return None
+    request = Request(
+        BUILD_TURN_URL,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        data=json.dumps({"chatId": chat_id, "text": text}).encode("utf-8"),
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(request, timeout=180) as response:
+            reply = json.loads(response.read().decode("utf-8")).get("reply")
+    except Exception:  # noqa: BLE001 - the chat shows "unavailable"
+        return None
+    return reply if isinstance(reply, str) and reply else None
+
+
 def get_personality(personality_id: str) -> Tuple[bool, Personality]:
     request = Request(PERSONALITY_URL % personality_id, method="GET")
     successful, personality_dto = send_request(request)
@@ -191,14 +266,34 @@ def get_chat(chat_id: str) -> Tuple[bool, Optional[Chat]]:
     successful, chat_dto = send_request(request)
     if not successful or not isinstance(chat_dto, dict):
         return False, None
-    return True, Chat(chat_dto)
+    try:
+        return True, Chat(chat_dto)
+    except (KeyError, TypeError):
+        # A 2xx answer without the chat fields is no chat: report, do not raise.
+        return False, None
+
+
+def get_chat_and_personality(
+    chat_id: str,
+) -> Tuple[bool, Optional[Chat], Optional[Personality]]:
+    """The chat as read and the persona delivered for it, for an identity check.
+
+    ``get_personality_from_chat`` hands back only the persona and drops the
+    chat that was read; a caller that must compare the chat id and the chat's
+    persona with what it asked for (ADR D14) needs both.
+    """
+    successful, chat = get_chat(chat_id)
+    if not successful or chat is None:
+        return False, None, None
+    successful, personality = get_personality(chat.personality_id)
+    if not successful or personality is None:
+        return False, chat, None
+    return True, chat, personality
 
 
 def get_personality_from_chat(chat_id: str) -> Tuple[bool, Optional[Personality]]:
-    successful, chat = get_chat(chat_id)
-    if not successful or chat is None:
-        return False, None
-    return get_personality(chat.personality_id)
+    successful, chat, personality = get_chat_and_personality(chat_id)
+    return successful, personality
 
 
 def create_chat_message(
@@ -206,7 +301,10 @@ def create_chat_message(
     message_content: str,
     is_user: bool,
     meta: Optional[dict] = None,
+    *,
+    local_only: bool = False,
 ) -> Tuple[bool, ChatMessage]:
+    """Store one chat line. ``local_only`` is Bob's checked, proxy-free transport."""
     payload: dict = {"isUser": is_user, "content": message_content}
     if meta is not None:
         payload["meta"] = meta
@@ -217,10 +315,14 @@ def create_chat_message(
         headers={"Content-Type": "application/json"},
         data=data,
     )
-    successful, chat_message_dto = send_request(request)
+    successful, chat_message_dto = send_request(request, local_only=local_only)
     if not successful or not isinstance(chat_message_dto, dict):
         return False, None
-    return True, ChatMessage(chat_message_dto)
+    try:
+        return True, ChatMessage(chat_message_dto)
+    except (KeyError, TypeError):
+        # Stored or not, an answer without the message fields cannot be trusted.
+        return False, None
 
 
 def delete_chat_message(chat_id: str, message_id: str) -> bool:

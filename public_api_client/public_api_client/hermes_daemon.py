@@ -53,6 +53,14 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+from pib_hermes_config.build_assistant import (  # noqa: F401 - BobRefused is re-exported
+    BOB_ID,
+    BobRefused,
+    enforce_turn_owner,
+    is_bob,
+    is_local_url,
+    log_refusal,
+)
 from public_api_client import turn_failure
 
 DEFAULT_HOST = "127.0.0.1"
@@ -558,6 +566,9 @@ def ensure_profile_home(
 
     if not isinstance(personality_id, str) or not personality_id:
         raise ValueError("personality_id must be a non-empty string")
+    if is_bob(personality_id):
+        # Whatever a caller asks for, Bob's profile is written without tools.
+        tool_calling = False
 
     mapping = (
         provider_for_profile(provider, base_url)
@@ -707,6 +718,8 @@ def ensure_profile_home(
             personality_reasoning=personality_reasoning,
             tool_calling=tool_calling,
         )
+    if is_bob(personality_id):
+        _lock_bob_profile(profile_dir)
     align_profile_ownership(profile_dir)
     os.chmod(profile_dir, 0o700)
     os.chmod(soul_path, 0o644)
@@ -731,6 +744,168 @@ def ensure_profile_home(
         "created": created,
         "factory": factory,
     }
+
+
+def _lock_bob_profile(profile_dir: str) -> None:
+    """Remove every toolset and MCP server from Bob's config.yaml (ADR D10)."""
+    import yaml
+
+    path = os.path.join(profile_dir, "config.yaml")
+    with open(path, encoding="utf-8") as handle:
+        config = yaml.safe_load(handle) or {}
+    config["platform_toolsets"] = {"cli": []}
+    servers = config.get("mcp_servers") or {}
+    config["mcp_servers"] = {"pib": {**(servers.get("pib") or {}), "enabled": False}}
+    with open(path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(config, handle, sort_keys=False)
+
+
+def _refuse_dispatch(*_args, **_kwargs):
+    log_refusal("tool_dispatch", "toolfree_personality")
+    raise BobRefused()
+
+
+def _toolless_bob_agent():
+    """A new agent for one Bob request, proven to carry no tool.
+
+    Built outside the agent cache with no session store, so neither a warm agent
+    nor a restarted cache can hand Bob somebody else's tools. Raises BobRefused
+    unless the route is the local model and the agent reports an empty list.
+    """
+    from pib_hermes_config import profile_dir_for
+    from pib_hermes_config.local_model import API_NAME
+    from public_api_client.hermes_agent_client import profile_hermes_settings
+
+    model, provider, base_url, _env = profile_hermes_settings(profile_dir_for(BOB_ID))
+    if model != API_NAME or not is_local_url(base_url):
+        log_refusal("bob_agent", "route_not_local")
+        raise BobRefused()
+    ensure_hermes_source_on_path()
+    agent_cls = importlib.import_module("run_agent").AIAgent
+    agent = agent_cls(
+        model=model,
+        provider=provider,
+        base_url=base_url,
+        api_key=None,
+        session_db=None,
+        session_id=None,
+        # Empty lists, not None: None means "every toolset" to Hermes.
+        enabled_toolsets=[],
+        disabled_toolsets=["pib", "memory", "skills", "vision", "terminal"],
+        max_iterations=1,
+        platform="cli",
+        skip_memory=True,
+    )
+    missing = object()
+    tools = getattr(agent, "tools", missing)
+    if tools is missing or tools or getattr(agent, "valid_tool_names", None):
+        log_refusal("bob_agent", "tools_not_empty")
+        raise BobRefused()
+    # Second lock: a tool call invented by the model reaches no executor. An
+    # override of a method this Hermes does not have would lock nothing, so
+    # both dispatch entry points must exist before the agent is trusted.
+    if not all(callable(getattr(agent, name, None)) for name in _DISPATCHERS):
+        log_refusal("bob_agent", "dispatcher_unknown")
+        raise BobRefused()
+    for name in _DISPATCHERS:
+        setattr(agent, name, _refuse_dispatch)
+    return agent
+
+
+#: Hermes' two tool entry points; the lock replaces both (see test_build_assistant_lock).
+_DISPATCHERS = ("_execute_tool_calls", "_invoke_tool")
+
+
+def check_bob_policy() -> None:
+    """Raise BobRefused unless a tool-free local agent really answers right now.
+
+    Building the agent proves the tool list, not the model: the probe asks for
+    the single word OK and accepts only a recognised, successful text answer
+    that is that word and nothing else (ADR D15). Error objects, empty or
+    unknown shapes, non-text values and longer sentences are "not answering"
+    (the general ``_coerce_reply`` stays as it is for Eva).
+    """
+    from pib_hermes_config import profile_dir_for
+
+    with hermes_home_scope(profile_dir_for(BOB_ID)):
+        agent = _toolless_bob_agent()
+        try:
+            reply = agent.run_conversation(user_message=BOB_PROBE_PROMPT)
+        except BobRefused:
+            raise
+        except Exception:  # noqa: BLE001 - a silent model is "not available"
+            log_refusal("bob_agent", "model_not_answering")
+            raise BobRefused() from None
+        finally:
+            _close_agent(agent)
+    if not _is_probe_success(reply):
+        log_refusal("bob_agent", "model_not_answering")
+        raise BobRefused()
+
+
+#: Exact wording of ADR D15; the strict comparison below depends on it.
+BOB_PROBE_PROMPT = "Reply with exactly the single word OK and nothing else."
+
+# The whole answer must be the word: a search would also pass "NOT OK" or
+# "Error: expected OK". Only one trailing "." or "!" and trailing whitespace
+# are tolerated, because each more tolerance is a way back to "contains".
+# Leading whitespace is not: "\nOK" is not the answer that was asked for.
+# "okay" is deliberately not accepted either (D15).
+_PROBE_OK = re.compile(r"ok[.!]?\s*", re.IGNORECASE)
+
+
+def _is_probe_success(reply: object) -> bool:
+    """True only for a known success shape whose whole text is the word OK.
+
+    Known shapes: a plain string, or a turn result dict whose
+    ``final_response`` is a string and which carries no error or failure flag.
+    Error flags are checked first and win over any text.
+    """
+    if isinstance(reply, dict):
+        if reply.get("error") or reply.get("failed") is True:
+            return False
+        if reply.get("success") is False or reply.get("completed") is False:
+            return False
+        text = reply.get("final_response")
+    else:
+        text = reply
+    return isinstance(text, str) and bool(_PROBE_OK.fullmatch(text))
+
+
+MAX_CANDIDATES = 3
+
+
+def classify_for_bob(question: str, choices: list) -> list:
+    """Up to three offered ids the local model names for ``question``.
+
+    Several ids mean the question is ambiguous: the caller asks the builder
+    which one is meant. Anything the model says that is not an offered id is
+    dropped, so no model text is ever shown or acted upon.
+    """
+    from pib_hermes_config import profile_dir_for
+
+    allowed = {str(choice["id"]) for choice in choices}
+    listing = "\n".join(
+        f"{choice['id']}: {choice['section']} - {choice['excerpt']}"
+        for choice in choices
+    )
+    prompt = (
+        "Pick the book entries that answer the question. Reply with up to "
+        f"{MAX_CANDIDATES} ids separated by commas, best first, or NONE.\n\n"
+        f"Entries:\n{listing}\n\nQuestion: {question}"
+    )
+    with hermes_home_scope(profile_dir_for(BOB_ID)):
+        agent = _toolless_bob_agent()
+        try:
+            answer = _coerce_reply(agent.run_conversation(user_message=prompt))
+        finally:
+            _close_agent(agent)
+    picked: list = []
+    for token in answer.replace("\n", ",").split(","):
+        token = token.strip().strip("`'\"")
+        if token in allowed and token not in picked:
+            picked.append(token)
+    return picked[:MAX_CANDIDATES]
 
 
 @contextlib.contextmanager
@@ -1767,6 +1942,11 @@ def run_turn_in_process(
     message_history: Optional[int] = None,
 ) -> str:
     """Execute a turn inside the personality's context-local Hermes home."""
+    # Bob never gets an agent turn: its chat is answered by the Flask API. The
+    # chat's owner decides, not the optional id the caller sent along; this runs
+    # before any profile, cache or agent is touched.
+    enforce_turn_owner(chat_id, personality_id)
+
     scope = contextlib.nullcontext()
     profile_dir = None
     if personality_id:
@@ -1880,6 +2060,15 @@ class HermesDaemonHandler(BaseHTTPRequestHandler):
         if parsed.path.rstrip("/") == "/health":
             self._send_json(200, {"status": "ok"})
             return
+        if parsed.path.rstrip("/") == "/bob/policy":
+            try:
+                check_bob_policy()
+            except Exception as exc:  # noqa: BLE001 - any doubt means closed
+                logging.warning("bob policy unproven: %s", type(exc).__name__)
+                self._send_json(503, {"ok": False})
+                return
+            self._send_json(200, {"ok": True})
+            return
         if parsed.path.rstrip("/") == "/profile":
             personality_ids = parse_qs(parsed.query).get("personality_id", [])
             if not personality_ids or not personality_ids[0]:
@@ -1912,7 +2101,7 @@ class HermesDaemonHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 — http.server API
         path = urlparse(self.path).path.rstrip("/")
-        if path not in {"/turn", "/profile", "/warm"}:
+        if path not in {"/turn", "/profile", "/warm", "/bob/classify"}:
             self._send_json(404, {"error": "not found"})
             return
 
@@ -1932,6 +2121,19 @@ class HermesDaemonHandler(BaseHTTPRequestHandler):
             if path == "/profile":
                 payload["ok"] = False
             self._send_json(400, payload)
+            return
+
+        if path == "/bob/classify":
+            question, choices = data.get("question"), data.get("choices")
+            try:
+                if not isinstance(question, str) or not isinstance(choices, list):
+                    raise ValueError("bad request")
+                picked = classify_for_bob(question, choices)
+            except Exception as exc:  # noqa: BLE001 - no user data in the log
+                logging.warning("bob classify failed: %s", type(exc).__name__)
+                self._send_json(503, {"ok": False})
+                return
+            self._send_json(200, {"ok": True, "ids": picked})
             return
 
         if path == "/profile":
@@ -2070,6 +2272,14 @@ class HermesDaemonHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "stream must be a boolean"})
             return
 
+        # Whatever runner is installed (warm cache, in-process, subprocess), the
+        # chat's owner is checked first. A refusal never starts the stream.
+        try:
+            enforce_turn_owner(chat_id, personality_id)
+        except BobRefused:
+            self._send_json(403, {"ok": False, "error": "not available for this chat"})
+            return
+
         runner = getattr(self.server, "turn_runner", None) or _default_turn_runner
         turn_start = time.monotonic()
         logging.info(
@@ -2201,7 +2411,7 @@ def resolve_prewarm_personality_id(
             continue
         personality_id = row.get("personalityId") or row.get("personality_id")
         channel = row.get("effectiveChannel") or row.get("channel") or "smart"
-        if channel == "direct":
+        if channel == "direct" or is_bob(personality_id):
             continue
         if personality_id:
             return str(personality_id)
@@ -2252,6 +2462,15 @@ def warm_personality(personality_id: str) -> dict:
     calls a model. A ``hello`` turn would spend tokens and would still not
     prepare the toolsets of this personality.
     """
+    if is_bob(personality_id):
+        log_refusal("warm_agent", "toolfree_personality")
+        return {
+            "personality_id": personality_id,
+            "state": WARM_STATE_COLD,
+            "warm": False,
+            "elapsedMs": 0.0,
+            "reason": WARM_REASON_AGENT_UNAVAILABLE,
+        }
     started = time.monotonic()
     reason = None
     try:
@@ -2297,6 +2516,8 @@ def _construct_warm_agent_for_personality(personality_id: str) -> Optional[str]:
         provider_key_for_turn,
     )
 
+    if is_bob(personality_id):
+        return WARM_REASON_AGENT_UNAVAILABLE
     profile_dir = profile_dir_for(personality_id)
     with hermes_home_scope(profile_dir):
         ensure_profile(personality_id)

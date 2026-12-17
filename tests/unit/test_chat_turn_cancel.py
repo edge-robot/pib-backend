@@ -29,6 +29,12 @@ from voice_assistant.chat_turn import (
 )
 
 
+@pytest.fixture()
+def chat_owner_id():
+    """The chats of this module belong to the personality its tests build."""
+    return "pers-1"
+
+
 def _turn_state_events(publisher) -> list[dict]:
     events = []
     for call in publisher.publish.call_args_list:

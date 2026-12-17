@@ -63,6 +63,12 @@ def _assert_delta_only_sentence_feedback(
 from ros_stubs import install_ros_stubs as _install_ros_stubs
 
 
+@pytest.fixture()
+def chat_owner_id():
+    """The chats of this module belong to the personality its tests build."""
+    return "pers-1"
+
+
 @pytest.fixture(scope="module")
 def chat_module():
     # Do not leave fake, non-package API clients installed for later test files.
@@ -1409,7 +1415,7 @@ def test_retired_direct_without_tools_is_explicit_before_key_store(
 
     personality = MagicMock()
     personality.message_history = 5
-    personality.personality_id = "pers-2"
+    personality.personality_id = "pers-1"
     personality.assistant_model.api_name = "gpt-6"
     personality.assistant_model.has_image_support = True
     personality.assistant_model.capabilities = {"images": True}
@@ -1492,7 +1498,7 @@ def test_direct_without_tools_runs_a_plain_chat_on_the_supported_model(
 
     personality = MagicMock()
     personality.message_history = 5
-    personality.personality_id = "pers-3"
+    personality.personality_id = "pers-1"
     personality.assistant_model.api_name = "gemini-3.8-flash"
     personality.assistant_model.has_image_support = True
     personality.assistant_model.capabilities = {"images": True}
@@ -1717,7 +1723,7 @@ def test_direct_channel_never_uses_hermes_even_with_a_tool_capable_cloud_model(
     personality = MagicMock()
     personality.message_history = 5
     personality.description = "Du bist pib."
-    personality.personality_id = "pers-direct-cloud"
+    personality.personality_id = "pers-1"
     personality.assistant_model.api_name = "pib-cloud"
     personality.assistant_model.has_image_support = False
     personality.assistant_model.capabilities = {"images": False, "tools": True}
@@ -1805,7 +1811,7 @@ def test_a_turn_announces_its_transport_and_model_on_the_trace_topic(
         personality = MagicMock()
         personality.message_history = 5
         personality.description = "Du bist pib."
-        personality.personality_id = "pers-trace"
+        personality.personality_id = "pers-1"
         personality.assistant_model.api_name = api_name
         personality.assistant_model.has_image_support = False
         personality.assistant_model.capabilities = {"images": False, "tools": tools}
@@ -2407,7 +2413,7 @@ def _local_smart_personality():
     personality = MagicMock()
     personality.message_history = 5
     personality.description = "Du bist der lokale pib."
-    personality.personality_id = "pers-local"
+    personality.personality_id = "pers-1"
     personality.assistant_model.api_name = "qwen-fast"
     personality.assistant_model.has_image_support = False
     personality.tool_calling = True
@@ -2788,7 +2794,9 @@ def test_chat_turn_aborts_cleanly_when_chat_cannot_be_resolved(
     hermes_stream.assert_not_called()
     goal_handle.abort.assert_called_once()
     goal_handle.succeed.assert_not_called()
-    assert result.text == ""
-    error_messages = [call[0][0] for call in logger.error.call_args_list]
-    assert any("unknown-chat-2046" in msg for msg in error_messages)
+    # The chat is read before anything is stored (ADR D14): the builder gets a
+    # reason, the user line was never written, and no id reaches the log.
+    assert "nichts gespeichert" in result.text
+    chat_node.create_chat_message.assert_not_called()
+    assert "unknown-chat-2046" not in caplog.text
     assert not any("TypeError" in record.message for record in caplog.records)
