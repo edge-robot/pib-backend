@@ -78,7 +78,7 @@ def chat_owner_is_not_bob(monkeypatch: pytest.MonkeyPatch, chat_owner_id: str) -
     from pib_hermes_config import build_assistant
 
     monkeypatch.setattr(
-        build_assistant, "lookup_chat_owner", lambda _chat_id: chat_owner_id
+        build_assistant, "lookup_chat_owner", lambda _chat_id, base=None: chat_owner_id
     )
 
 

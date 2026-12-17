@@ -115,6 +115,7 @@ class ApiState:
         self.lock = lock
         self.lock_free_during_owner = None
         self.third_port = None
+        self.on_owner = None  # called while the owner GET is being answered
 
 
 def _api_handler(state: ApiState):
@@ -154,6 +155,8 @@ def _api_handler(state: ApiState):
             kind = self._kind()
             if kind == "owner":
                 state.lock_free_during_owner = state.lock.free()
+                if state.on_owner:
+                    state.on_owner()
             if self._overridden(kind):
                 return
             if kind == "owner":
@@ -833,6 +836,44 @@ def test_routes_that_differ_from_the_checked_base_are_refused_before_the_first_p
     w.goal.succeed.assert_not_called()
     assert ThirdParty.hits == []
     assert_stopped_closed(w, "reason=target_not_local")
+
+
+def test_an_environment_switch_during_the_owner_get_is_no_second_base(
+    wiring, monkeypatch
+):
+    """A answers the owner, then the process environment says B and the client is B.
+
+    One base is read for the GET and kept for the comparison; reading it again
+    after the answer would match the client and send the first POST to B.
+    """
+    w = wiring
+    w.state.owner = BOB_ID
+    other = f"http://localhost:{w.port}"  # allowed on its own, not the same base
+    _repoint_client(monkeypatch, w.chat_module, other, w.port)
+    w.state.on_owner = lambda: monkeypatch.setenv("FLASK_API_BASE_URL", other)
+    w.run()
+    assert [e[:2] for e in w.state.events] == [("GET", "owner")]
+    assert w.posts() == [] and w.state.messages == []
+    assert w.dispatches() == []
+    w.goal.abort.assert_called_once()
+    w.goal.succeed.assert_not_called()
+    assert_stopped_closed(w, "reason=target_not_local")
+
+
+@pytest.mark.parametrize("text", ["", "   \n"])
+def test_an_empty_bob_question_stops_before_the_turn_and_stores_nothing(wiring, text):
+    """chat.py reports "" as written; the turn must not go on to answer alone."""
+    w = wiring
+    w.state.owner = BOB_ID
+    w.goal.request.text = text
+    w.run()
+    assert [e[:2] for e in w.state.events] == [("GET", "owner")]  # no POST at all
+    assert w.posts() == [] and w.state.messages == []
+    assert w.dispatches() == []
+    w.goal.abort.assert_called_once()
+    w.goal.succeed.assert_not_called()
+    assert "Die Frage an Bob ist leer" in w.result.text
+    assert_stopped_closed(w, "reason=question_empty")
 
 
 def test_an_environment_proxy_without_no_proxy_is_ignored_for_bob(wiring):

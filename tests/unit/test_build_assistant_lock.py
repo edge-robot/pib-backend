@@ -318,7 +318,7 @@ def owners(monkeypatch):
     """The API's chat -> owner answers. 'down' cannot be read at all."""
     table = {}
 
-    def lookup(chat_id):
+    def lookup(chat_id, base=None):
         if chat_id == "down":
             raise build_assistant.OwnerLookupFailed("503")
         return table.get(chat_id)
@@ -817,7 +817,7 @@ def test_profile_is_locked_whatever_the_caller_asks(monkeypatch):
 def test_chat_node_never_dispatches_for_bob(chat_module, chat_node, monkeypatch, reply):
     client = chat_module.voice_assistant_client
     # The owner decides the path (ADR D14); no other GET is needed for Bob.
-    monkeypatch.setattr(build_assistant, "lookup_chat_owner", lambda _id: BOB_ID)
+    monkeypatch.setattr(build_assistant, "lookup_chat_owner", lambda _id, base=None: BOB_ID)
     # This node test uses a stub client; the real route check has its own tests.
     monkeypatch.setattr(build_assistant, "checked_api_base", lambda: "http://x:5000")
     monkeypatch.setattr(client, "routes_match", lambda _base: True, raising=False)

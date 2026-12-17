@@ -35,6 +35,10 @@ def _chat():
 
 #: What the builder reads when a turn is stopped before anything is stored.
 _CLOSED_REASONS = {
+    "question_empty": (
+        "Die Frage an Bob ist leer. "
+        "Es wurde nichts gespeichert und nichts ausgeführt."
+    ),
     "owner_unverified": (
         "Der Chat konnte nicht eindeutig zugeordnet werden. "
         "Es wurde nichts gespeichert und nichts ausgeführt."
@@ -801,36 +805,39 @@ class ChatHermesMixin:
         result.text_type = _chat().Chat.Goal.TEXT_TYPE_SENTENCE
         return result
 
-    def _bob_routes_are_the_checked_base(self) -> bool:
-        """True when owner lookup and all Bob routes use one checked local base.
+    def _bob_routes_are_the_checked_base(self, base: Optional[str]) -> bool:
+        """True when the base used for the owner GET is also every Bob route.
 
-        The lookup reads the environment per call, the client binds its URLs at
-        import; two different but individually allowed bases, or an old path
-        prefix, would pass a host check and still send the first POST elsewhere.
+        ``base`` is the value the owner lookup actually used (read once in
+        ``_resolve_chat_owner``). The client binds its URLs at import, so two
+        different but individually allowed bases, or an old path prefix, would
+        pass a host check and still send the first POST elsewhere (ADR D14).
         """
         try:
-            base = _policy.checked_api_base()
             return base is not None and _chat().voice_assistant_client.routes_match(
                 base
             )
         except Exception:  # noqa: BLE001 - any doubt means closed
             return False
 
-    def _resolve_chat_owner(self, chat_id: str) -> Optional[str]:
-        """The confirmed owner of ``chat_id`` from the local API, else None.
+    def _resolve_chat_owner(self, chat_id: str):
+        """``(owner, base)`` from the local API, or ``(None, None)``.
 
         Runs before anything is written and outside ``voice_assistant_client_lock``
-        (a plain Lock: the later write takes it itself). The lookup uses the
-        verified local opener, so a foreign base, a proxy or a redirect gives
-        no owner. The caller's idea of who owns the chat is never consulted.
+        (a plain Lock: the later write takes it itself). The base is read once
+        here and handed to the lookup, so the owner answer and the later route
+        comparison cannot come from two different environment readings. The
+        lookup uses the verified local opener, so a foreign base, a proxy or a
+        redirect gives no owner. The caller's idea of the owner is never used.
         """
         try:
-            owner = _policy.lookup_chat_owner(str(chat_id))
+            base = _policy.checked_api_base()
+            owner = _policy.lookup_chat_owner(str(chat_id), base=base)
         except Exception:  # noqa: BLE001 - any doubt about the owner means closed
-            return None
+            return None, None
         if not isinstance(owner, str) or not owner.strip():
-            return None
-        return owner
+            return None, None
+        return owner, base
 
     def _execute_chat_turn(self, goal_handle: ServerGoalHandle):
         t0 = _chat().time.monotonic()
@@ -855,7 +862,7 @@ class ChatHermesMixin:
         # Who owns this chat is settled first, from the local API, before any
         # line is written or any GET that routes the turn (ADR D14). Unclear
         # means closed: nothing is stored, nothing is dispatched.
-        owner = self._resolve_chat_owner(chat_id)
+        owner, owner_base = self._resolve_chat_owner(chat_id)
         if owner is None:
             return self._abort_turn_closed(goal_handle, "owner_unverified")
         if is_bob(owner):
@@ -864,8 +871,12 @@ class ChatHermesMixin:
             # One checked base serves the whole turn: the owner lookup and every
             # route the writes and the turn will use must be that same base
             # (ADR D14), settled before the first POST.
-            if not self._bob_routes_are_the_checked_base():
+            if not self._bob_routes_are_the_checked_base(owner_base):
                 return self._abort_turn_closed(goal_handle, "target_not_local")
+            # A question that was never typed has nothing to store; the turn
+            # must not start and answer alone (chat.py reports "" as success).
+            if not str(content or "").strip():
+                return self._abort_turn_closed(goal_handle, "question_empty")
             if not self.create_chat_message(
                 chat_id, content, True, False, True, local_only=True
             ):
