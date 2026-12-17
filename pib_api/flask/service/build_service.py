@@ -79,10 +79,18 @@ class BuildService:
     def __init__(self, repository: Optional[BuildProgressRepository] = None):
         self.repository = repository or BuildProgressRepository()
 
-    def read(self) -> dict:
-        """The state document; a failing component is named in ``errors``."""
+    def read(
+        self, bob_error_override: Optional[str] = None, held: Optional[tuple] = None
+    ) -> dict:
+        """The state document; a failing component is named in ``errors``.
+
+        ``bob_error_override`` carries the concrete reason a provisioning
+        attempt just failed with, instead of the generic "not created".
+        ``held`` is a ``(snapshot, error)`` pair the caller already took from
+        ``catalog.current()``, so one chat turn quotes one book state.
+        """
         errors = []
-        snapshot, book_error = catalog.current()
+        snapshot, book_error = held if held is not None else catalog.current()
         if book_error:
             errors.append(_error("book", book_error))
         try:
@@ -91,7 +99,7 @@ class BuildService:
             logging.error("bob status failed: %s", type(exc).__name__)
             bob_id, bob_error = None, "readFailed"
         if bob_error:
-            errors.append(_error("bob", bob_error))
+            errors.append(_error("bob", bob_error_override or bob_error))
 
         started, last, following = None, None, None
         try:

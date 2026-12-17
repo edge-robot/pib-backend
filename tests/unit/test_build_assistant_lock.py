@@ -1,12 +1,21 @@
-"""Bob's technical lock in the daemon, the agent client and the chat node."""
+"""Bob's technical lock in the daemon, the agent client and the chat node.
+
+The fake agent below behaves like Hermes' conversation loop: when the "model"
+asks for a tool, the loop hands the call to ``_execute_tool_calls``, which
+reaches ``_invoke_tool``, which reaches the executor. ``FakeAgent.executed`` is
+the counting hardware dummy at the end of that chain: every test that says
+"null dispatches" asserts it stayed empty.
+"""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import sys
 import threading
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.error import HTTPError
@@ -15,11 +24,13 @@ from urllib.request import Request, urlopen
 import pytest
 import yaml
 
-from pib_hermes_config import profile_dir_for
-from pib_hermes_config.build_assistant import BOB_ID
+from pib_hermes_config import build_assistant, profile_dir_for
+from pib_hermes_config.build_assistant import BOB_ID, is_daemon_url, is_local_url
 from public_api_client import hermes_agent_client, hermes_daemon
 
 from test_chat_hermes_routing import chat_module, chat_node  # noqa: F401
+
+EVA_ID = "11111111-1111-4111-8111-111111111111"
 
 
 class FakeAgent:
@@ -28,14 +39,36 @@ class FakeAgent:
     leak: list = []
     answer = "s1"
     built: list = []
+    executed: list = []  # the counting dummy behind the dispatchers
+    asks_for_tool = None  # a tool the "model" asks for during the conversation
+    loop_entry = "_execute_tool_calls"  # which dispatcher Hermes' loop calls
 
     def __init__(self, **kwargs):
         self.tools = list(self.leak)
         self.kwargs = kwargs
         FakeAgent.built.append(self)
 
+    def _invoke_tool(self, name, arguments=None):
+        FakeAgent.executed.append(name)
+        return "done"
+
+    def _execute_tool_calls(self, calls):
+        return [self._invoke_tool(call["name"]) for call in calls]
+
     def run_conversation(self, user_message):
-        return {"final_response": self.answer}
+        if FakeAgent.asks_for_tool:
+            # Hermes' loop: a tool call in the model's answer goes to a dispatcher.
+            if FakeAgent.loop_entry == "_invoke_tool":
+                self._invoke_tool(FakeAgent.asks_for_tool)
+            else:
+                self._execute_tool_calls([{"name": FakeAgent.asks_for_tool}])
+        if isinstance(FakeAgent.answer, Exception):
+            raise FakeAgent.answer
+        return {"final_response": FakeAgent.answer}
+
+
+class AgentWithoutInvoke(FakeAgent):
+    _invoke_tool = None  # a Hermes that has no such method
 
 
 @pytest.fixture()
@@ -47,11 +80,15 @@ def bob_profile(monkeypatch):
             {
                 "model": "qwen-fast",
                 "provider": "custom",
-                "providers": {"custom": {"base_url": "http://127.0.0.1:11434/v1"}},
+                "providers": {
+                    "custom": {"base_url": "http://host.docker.internal:11434/v1"}
+                },
             }
         )
     )
     FakeAgent.leak, FakeAgent.answer, FakeAgent.built = [], "s1", []
+    FakeAgent.executed, FakeAgent.asks_for_tool = [], None
+    FakeAgent.loop_entry = "_execute_tool_calls"
     monkeypatch.setitem(
         sys.modules, "run_agent", types.SimpleNamespace(AIAgent=FakeAgent)
     )
@@ -71,27 +108,273 @@ CHOICES = [{"id": "s1", "section": "a", "excerpt": "b"}]
 
 
 def test_classification_uses_a_fresh_agent_without_tools(bob_profile):
-    assert hermes_daemon.classify_for_bob("q", CHOICES) == "s1"
-    assert hermes_daemon.classify_for_bob("q", CHOICES) == "s1"
+    assert hermes_daemon.classify_for_bob("q", CHOICES) == ["s1"]
+    assert hermes_daemon.classify_for_bob("q", CHOICES) == ["s1"]
     assert len(FakeAgent.built) == 2
     agent = FakeAgent.built[0]
     assert agent.kwargs["enabled_toolsets"] == []
     assert agent.kwargs["session_db"] is None and agent.kwargs["skip_memory"]
-    with pytest.raises(hermes_daemon.BobRefused):
-        agent._execute_tool_calls("move_motor")
     FakeAgent.answer = "run_program"
-    assert hermes_daemon.classify_for_bob("q", CHOICES) is None
+    assert hermes_daemon.classify_for_bob("q", CHOICES) == []
 
 
-@pytest.mark.parametrize("case", ["tools", "external"])
+@pytest.mark.parametrize(
+    "answer,expected",
+    [("s1, s2, s1", ["s1", "s2"]), ("NONE", []), ("`s2`\n s1", ["s2", "s1"]), ("", [])],
+)
+def test_classification_keeps_only_offered_ids_at_most_three(
+    bob_profile, answer, expected
+):
+    choices = [{"id": f"s{n}", "section": "a", "excerpt": "b"} for n in (1, 2, 3, 4)]
+    FakeAgent.answer = answer
+    assert hermes_daemon.classify_for_bob("q", choices) == expected
+    FakeAgent.answer = "s1,s2,s3,s4"
+    assert hermes_daemon.classify_for_bob("q", choices) == ["s1", "s2", "s3"]
+
+
+@pytest.mark.parametrize("entry", ["_execute_tool_calls", "_invoke_tool"])
+def test_a_tool_call_in_the_conversation_reaches_no_executor(
+    bob_profile, caplog, entry
+):
+    """The dispatcher contract, in the turn itself.
+
+    The fake loop calls the dispatcher the way Hermes does when the model asks
+    for a tool. The replaced method must refuse and log, and the executor
+    behind it must never run.
+    """
+    FakeAgent.loop_entry = entry
+    FakeAgent.asks_for_tool = "move_motor"
+    with caplog.at_level(logging.WARNING, logger="pib.build_assistant"):
+        with pytest.raises(hermes_daemon.BobRefused):
+            hermes_daemon.classify_for_bob("SECRET question", CHOICES)
+    assert FakeAgent.executed == []
+    assert "operation=tool_dispatch" in caplog.text
+    assert "move_motor" not in caplog.text and "SECRET" not in caplog.text
+    # The same lock holds when the loop calls the other entry point directly.
+    agent = hermes_daemon._toolless_bob_agent()
+    for method, args in (("_invoke_tool", ("x", {})), ("_execute_tool_calls", ([],))):
+        with pytest.raises(hermes_daemon.BobRefused):
+            getattr(agent, method)(*args)
+    assert FakeAgent.executed == []
+
+
+def test_an_agent_without_the_known_dispatchers_is_not_trusted(
+    bob_profile, monkeypatch, caplog
+):
+    monkeypatch.setitem(
+        sys.modules, "run_agent", types.SimpleNamespace(AIAgent=AgentWithoutInvoke)
+    )
+    with caplog.at_level(logging.WARNING, logger="pib.build_assistant"):
+        with pytest.raises(hermes_daemon.BobRefused):
+            hermes_daemon.check_bob_policy()
+    assert "dispatcher_unknown" in caplog.text
+
+
+@pytest.mark.parametrize("case", ["tools", "external", "lan", "silent", "raises"])
 def test_unproven_policy_is_refused(bob_profile, case):
     if case == "tools":
         FakeAgent.leak = [{"name": "move_motor"}]
-    else:
+    elif case in ("external", "lan"):
+        host = "example.com" if case == "external" else "192.168.1.50"
         config = bob_profile / "config.yaml"
-        config.write_text(config.read_text().replace("127.0.0.1", "example.com"))
+        config.write_text(config.read_text().replace("host.docker.internal", host))
+    elif case == "silent":
+        FakeAgent.answer = "  "  # built an agent, but the model said nothing
+    else:
+        FakeAgent.answer = ConnectionError("model offline")
     with pytest.raises(hermes_daemon.BobRefused):
         hermes_daemon.check_bob_policy()
+    assert FakeAgent.executed == []
+
+
+def test_a_model_that_answers_proves_the_policy(bob_profile):
+    FakeAgent.answer = "OK"
+    hermes_daemon.check_bob_policy()
+    assert len(FakeAgent.built) == 1
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("http://host.docker.internal:11434/v1", True),
+        ("http://127.0.0.1:11434/v1", True),
+        ("http://localhost:11434", True),
+        ("http://[::1]:11434/v1/", True),
+        ("http://192.168.1.5:11434/v1", False),
+        ("http://10.0.0.1:11434/v1", False),
+        ("https://host.docker.internal:11434/v1", False),
+        ("http://host.docker.internal:8080/v1", False),
+        ("http://host.docker.internal/v1", False),
+        ("http://user:pw@localhost:11434/v1", False),
+        ("http://localhost:11434/v1?model=x", False),
+        ("http://localhost:11434/other", False),
+        ("http://localhost.evil.example:11434/v1", False),
+        ("http://host.docker.internal.evil.example:11434/v1", False),
+        ("", False),
+        (None, False),
+        ("not a url", False),
+    ],
+)
+def test_only_the_devices_own_model_route_counts_as_local(url, expected):
+    assert is_local_url(url) is expected
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("http://hermes-daemon:8088", True),
+        ("http://hermes-daemon:8088/", True),
+        ("http://127.0.0.1:8088", True),
+        ("http://192.168.1.9:8088", False),
+        ("http://hermes-daemon:9000", False),
+        ("http://hermes-daemon:8088/turn", False),
+        ("https://hermes-daemon:8088", False),
+        ("http://hermes-daemon.evil.example:8088", False),
+        ("", False),
+    ],
+)
+def test_only_the_devices_own_daemon_counts_as_internal(url, expected):
+    assert is_daemon_url(url) is expected
+
+
+# --- owner binding ----------------------------------------------------------
+
+
+@pytest.fixture()
+def owners(monkeypatch):
+    """The API's chat -> owner answers. 'down' cannot be read at all."""
+    table = {}
+
+    def lookup(chat_id):
+        if chat_id == "down":
+            raise build_assistant.OwnerLookupFailed("503")
+        return table.get(chat_id)
+
+    monkeypatch.setattr(build_assistant, "lookup_chat_owner", lookup)
+    return table
+
+
+class Hardware:
+    """Counting dummy for a turn runner: any call is a dispatch."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs["chat_id"])
+        return "reply"
+
+
+def serve(runner):
+    server = hermes_daemon.create_server(host="127.0.0.1", port=0)
+    server.turn_runner = runner
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def post_turn(server, body):
+    request = Request(
+        f"http://127.0.0.1:{server.server_address[1]}/turn",
+        data=json.dumps({"text": "SECRET", **body}).encode(),
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read())
+    except HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+CONTRADICTIONS = [
+    ("bob-chat", {"personality_id": EVA_ID}),  # Eva's id on Bob's chat
+    ("bob-chat", {}),  # no id at all
+    ("bob-chat", {"personality_id": BOB_ID.upper()}),  # Bob everywhere
+    ("eva-chat", {"personality_id": BOB_ID}),  # Bob's id on Eva's chat
+    ("down", {"personality_id": EVA_ID}),  # owner cannot be read
+]
+
+
+@pytest.fixture()
+def chats(owners):
+    owners.update({"bob-chat": BOB_ID, "eva-chat": EVA_ID})
+    return owners
+
+
+def warm_eva_agent():
+    """A cached agent of Eva: the warm state a contradiction must not reach."""
+    home = hermes_daemon.personality_home_key(EVA_ID)
+    with hermes_daemon._agent_cache_lock:
+        hermes_daemon._agent_cache[(home, "model", "key")] = MagicMock()
+    return home
+
+
+def test_daemon_turn_endpoint_refuses_contradictions_before_any_dispatch(chats, caplog):
+    runner = Hardware()
+    server = serve(runner)
+    try:
+        warm_eva_agent()
+        with caplog.at_level(logging.WARNING, logger="pib.build_assistant"):
+            for state_of_daemon in ("warm", "after restart"):
+                for chat_id, extra in CONTRADICTIONS:
+                    status, body = post_turn(server, {"chat_id": chat_id, **extra})
+                    assert status == 403 and "SECRET" not in json.dumps(body), (
+                        state_of_daemon,
+                        chat_id,
+                        extra,
+                    )
+                hermes_daemon.clear_agent_cache()  # the restart forgets the cache
+        assert runner.calls == []  # null dispatches
+        assert "operation=agent_turn" in caplog.text
+        assert "owner_mismatch" in caplog.text and "owner_unverified" in caplog.text
+        assert "SECRET" not in caplog.text and "bob-chat" not in caplog.text
+        # Eva's own chat is untouched: it still reaches the runner.
+        assert (
+            post_turn(server, {"chat_id": "eva-chat", "personality_id": EVA_ID})[0]
+            == 200
+        )
+        assert post_turn(server, {"chat_id": "new-chat"})[0] == 200  # a chat of nobody
+        assert runner.calls == ["eva-chat", "new-chat"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_in_process_turn_refuses_contradictions_and_leaves_the_warm_agent(
+    chats, monkeypatch
+):
+    reached = Hardware()
+    monkeypatch.setattr(
+        hermes_daemon, "_run_turn_in_home", lambda **kwargs: reached(**kwargs)
+    )
+    home = warm_eva_agent()
+    for chat_id, extra in CONTRADICTIONS:
+        with pytest.raises(hermes_daemon.BobRefused):
+            hermes_daemon.run_turn_in_process(
+                "SECRET", chat_id, personality_id=extra.get("personality_id")
+            )
+    assert reached.calls == []
+    with hermes_daemon._agent_cache_lock:
+        assert any(key[0] == home for key in hermes_daemon._agent_cache)  # untouched
+
+
+def test_client_refuses_contradictions_before_daemon_and_subprocess(chats, monkeypatch):
+    reached = MagicMock()
+    for name in ("_try_daemon_turn", "_get_daemon_session"):
+        monkeypatch.setattr(hermes_agent_client, name, reached)
+    monkeypatch.setattr(hermes_agent_client.subprocess, "run", reached)
+    for chat_id, extra in CONTRADICTIONS:
+        claim = extra.get("personality_id")
+        with pytest.raises(RuntimeError):
+            hermes_agent_client.run_turn("SECRET", chat_id, personality_id=claim)
+        with pytest.raises(RuntimeError):
+            next(
+                hermes_agent_client.stream_turn("SECRET", chat_id, personality_id=claim)
+            )
+        with pytest.raises(RuntimeError):
+            hermes_agent_client.run_turn_subprocess(
+                "SECRET", chat_id, personality_id=claim
+            )
+    assert reached.mock_calls == []
 
 
 def test_agent_paths_refuse_bob(caplog):
@@ -110,19 +393,74 @@ def test_agent_paths_refuse_bob(caplog):
     assert picked is None
 
 
-def test_daemon_turn_endpoint_refuses_bob_without_dispatch():
-    server = hermes_daemon.create_server(host="127.0.0.1", port=0)
+class OwnerApi(BaseHTTPRequestHandler):
+    """The API's owner route, as a real HTTP server on 127.0.0.1."""
+
+    replies = {
+        "/voice-assistant/chat/a/owner": (200, {"personalityId": EVA_ID}),
+        "/voice-assistant/chat/missing/owner": (404, {}),
+        "/voice-assistant/chat/broken/owner": (500, {}),
+        "/voice-assistant/chat/odd/owner": (200, {"unexpected": 1}),
+        "/voice-assistant/chat/moved/owner": (302, {}),
+    }
+    seen: list = []
+
+    def do_GET(self):  # noqa: N802 - http.server API
+        OwnerApi.seen.append(self.path)
+        status, body = self.replies.get(self.path, (404, {}))
+        self.send_response(status)
+        if status == 302:
+            self.send_header("Location", "http://127.0.0.1:1/elsewhere")
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def log_message(self, *_args):
+        pass
+
+
+def fresh_policy_module():
+    """build_assistant with the real owner lookup (the suite stubs it)."""
+    spec = importlib.util.spec_from_file_location("ba_real", build_assistant.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_owner_lookup_reads_the_api_and_never_follows_or_guesses(monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), OwnerApi)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        body = {"text": "move", "chat_id": "c", "personality_id": BOB_ID}
-        request = Request(
-            f"http://127.0.0.1:{server.server_address[1]}/turn",
-            data=json.dumps(body).encode(),
-            method="POST",
+        monkeypatch.setenv(
+            "FLASK_API_BASE_URL", f"http://127.0.0.1:{server.server_port}"
         )
-        with pytest.raises(HTTPError) as refused:
-            urlopen(request, timeout=5)
-        assert refused.value.code == 500
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")  # must be ignored
+        real = fresh_policy_module()
+        assert real.lookup_chat_owner("a") == EVA_ID
+        assert real.lookup_chat_owner("missing") is None  # unknown chat: nobody's
+        for unclear in ("broken", "odd", "moved"):
+            with pytest.raises(real.OwnerLookupFailed):
+                real.lookup_chat_owner(unclear)
+        assert "/voice-assistant/chat/a/owner" in OwnerApi.seen
+        assert all("elsewhere" not in path for path in OwnerApi.seen)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_owner_lookup_with_the_api_away_is_a_refusal_not_a_pass(monkeypatch):
+    monkeypatch.setenv("FLASK_API_BASE_URL", "http://127.0.0.1:1")
+    real = fresh_policy_module()
+    with pytest.raises(real.BobRefused):
+        real.enforce_turn_owner("c", EVA_ID)
+
+
+def test_daemon_turn_endpoint_refuses_bob_without_dispatch():
+    runner = Hardware()
+    server = serve(runner)
+    try:
+        status, _ = post_turn(server, {"chat_id": "c", "personality_id": BOB_ID})
+        assert status == 403 and runner.calls == []
     finally:
         server.shutdown()
         server.server_close()

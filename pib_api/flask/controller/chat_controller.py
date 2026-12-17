@@ -37,6 +37,17 @@ def get_chat_by_id(chat_id: str):
     return chat_schema.dump(chat)
 
 
+@bp.route("/<string:chat_id>/owner", methods=["GET"])
+def get_chat_owner(chat_id: str):
+    """Only the owning personality of a chat, without its messages.
+
+    Hermes turns read this before every agent turn (ADR D10): a chat owned by
+    Bob must never reach a tool-capable agent, whatever id the caller sends.
+    """
+    chat = chat_service.get_chat(chat_id)
+    return jsonify({"personalityId": chat.personality_id})
+
+
 @bp.route("/<string:chat_id>", methods=["PUT"])
 def update_chat(chat_id: str):
     chat_dto = upload_chat_schema.load(request.json)

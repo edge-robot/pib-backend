@@ -71,11 +71,23 @@ CEREBRA_FULLSCREEN_PROGRAM_NAME = "cerebra_fullscreen"
 
 @app.cli.command("ensure_bob")
 def ensure_bob_command() -> None:
-    """Create Bob once; prints why Bob is unavailable otherwise."""
+    """Create Bob once, without starting the project; exit 1 with the reason if not.
+
+    This is the provisioning step that is released on its own, before anybody
+    opens the list: ``flask --app run ensure_bob`` in the flask-app container.
+    Running it again changes nothing. It never runs by itself.
+    """
     from service import bob_service
 
-    bob_id, error = bob_service.ensure_bob()
-    click.echo(bob_id or f"Bob unavailable: {error}")
+    try:
+        bob_id, error = bob_service.ensure_bob()
+    except Exception as exc:  # noqa: BLE001 - one fixed line, no traceback with data
+        db.session.rollback()
+        bob_id, error = None, f"provisioning_failed ({type(exc).__name__})"
+    if not bob_id:
+        click.echo(f"Bob unavailable: {error}", err=True)
+        raise SystemExit(1)
+    click.echo(bob_id)
 
 
 @app.cli.command("seed_db")

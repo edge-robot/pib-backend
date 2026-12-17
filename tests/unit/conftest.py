@@ -39,6 +39,13 @@ from commands import seed_db  # noqa: E402
 from model.personality_model import Personality  # noqa: E402
 from service import personality_service  # noqa: E402
 
+# Runs against the real, externally built EDU head bundle (no copy in Git).
+# Collected only on request, so the suite never skips it:
+#   REAL_BUNDLE=<dir> python -m pytest tests/unit/test_build_assistant_real_bundle.py
+collect_ignore = (
+    [] if os.environ.get("REAL_BUNDLE") else ["test_build_assistant_real_bundle.py"]
+)
+
 
 @pytest.fixture(autouse=True)
 def local_ollama_absent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -49,6 +56,18 @@ def local_ollama_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     from service import local_model_service
 
     monkeypatch.setattr(local_model_service, "fetch_tags", lambda: {"models": []})
+
+
+@pytest.fixture(autouse=True)
+def chat_owner_is_not_bob(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agent turns read the chat's owner from the API (ADR D10); never the network here.
+
+    Without a chat owner of its own, a test's chat is nobody's: not Bob's.
+    Tests of the owner binding replace this lookup.
+    """
+    from pib_hermes_config import build_assistant
+
+    monkeypatch.setattr(build_assistant, "lookup_chat_owner", lambda _chat_id: None)
 
 
 @pytest.fixture(autouse=True)

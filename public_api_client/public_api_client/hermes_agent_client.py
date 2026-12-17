@@ -22,7 +22,7 @@ import time
 from typing import Callable, Iterator, Optional
 
 import yaml
-from pib_hermes_config.build_assistant import is_bob, log_refusal
+from pib_hermes_config.build_assistant import enforce_turn_owner
 from pib_hermes_config import (
     DEFAULT_SOUL,
     PROFILE_CONFIG_VERSION,
@@ -1446,9 +1446,8 @@ def stream_turn(
     raises so the voice node can retry through the established non-streaming
     path, including its subprocess fallback.
     """
-    if is_bob(personality_id):
-        log_refusal("agent_client", "toolfree_personality")
-        raise RuntimeError("Hermes agent turns are not available for Bob")
+    # The chat's owner decides (ADR D10); the optional personality id is a claim.
+    enforce_turn_owner(chat_id, personality_id)
     provider_key_for_turn()
     try:
         import requests
@@ -1536,7 +1535,11 @@ def run_turn_subprocess(
     enabled_toolsets: Optional[str] = DEFAULT_ENABLED_TOOLSETS,
     provider_key: Optional[str] = None,
 ) -> str:
-    """Run one turn via a oneshot Hermes CLI subprocess. Always returns text."""
+    """Run one turn via a oneshot Hermes CLI subprocess. Always returns text.
+
+    Raises BobRefused (a RuntimeError) for a Bob chat; that is not a text reply.
+    """
+    enforce_turn_owner(chat_id, personality_id)
     if not hermes_binary_available():
         logging.error(
             "hermes binary %s is missing or not executable (chat=%s); "
@@ -1619,9 +1622,9 @@ def run_turn(
     The warm daemon is preferred. When it is unreachable, the oneshot
     subprocess receives the store key in its own environment.
     """
-    if is_bob(personality_id):
-        log_refusal("agent_client", "toolfree_personality")
-        raise RuntimeError("Hermes agent turns are not available for Bob")
+    # Checked before the daemon and before the subprocess fallback, which would
+    # otherwise reach a tool-capable agent without the daemon's own check.
+    enforce_turn_owner(chat_id, personality_id)
     t0 = time.monotonic()
     logging.info(
         "[PERF_TRACE] HERMES_CLIENT_START chat=%s elapsed_ms=0.00",

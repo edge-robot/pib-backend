@@ -32,12 +32,16 @@ def start():
         build_service.build_service.start()
     except build_service.WriteFailed:
         return _fail("writeFailed", 503)
+    provisioning_error = None
     try:
-        bob_service.ensure_bob()
+        _, provisioning_error = bob_service.ensure_bob()
     except Exception as exc:  # noqa: BLE001 - the build is started either way
         db.session.rollback()
         log_refusal("ensure_bob", type(exc).__name__)
-    return jsonify(build_service.build_service.read())
+        provisioning_error = "provisioning_failed"
+    # The build is started either way; the reason Bob is missing is passed on
+    # as it is (collision, smart_unavailable, model_missing, ...).
+    return jsonify(build_service.build_service.read(provisioning_error))
 
 
 @bp.route("/confirm", methods=["POST"])
@@ -76,6 +80,13 @@ def turn():
     if chat is None or not is_bob(chat.personality_id):
         log_refusal("chat_turn", "foreign_chat")
         return _fail("notBobsChat", 403)
+    # A caller that names a personality must name the chat's owner. The stored
+    # owner decides; a different claim is a contradiction and is refused before
+    # the model or the book is touched.
+    claimed = body.get("personalityId")
+    if claimed is not None and not (isinstance(claimed, str) and is_bob(claimed)):
+        log_refusal("chat_turn", "owner_mismatch")
+        return _fail("notBobsChat", 403)
     return jsonify({"reply": build_chat_service.reply_to(body["text"])})
 
 
@@ -85,5 +96,10 @@ def get_image(image_id: str):
     image = snapshot.images.get(image_id) if snapshot else None
     if image is None:
         return _fail("unknownImage", 404)
+    # Chat links carry the source state they were quoted from (?v=<commit[:8]>).
+    # After a bundle change an old link must not show the new bundle's picture.
+    version = request.args.get("v")
+    if version is not None and version != snapshot.source_commit[:8]:
+        return _fail("staleImage", 404)
     # Bytes come from the verified snapshot, never from a path in the request.
     return Response(image[0], mimetype=image[1])

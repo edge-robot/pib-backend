@@ -53,8 +53,10 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
-from pib_hermes_config.build_assistant import (
+from pib_hermes_config.build_assistant import (  # noqa: F401 - BobRefused is re-exported
     BOB_ID,
+    BobRefused,
+    enforce_turn_owner,
     is_bob,
     is_local_url,
     log_refusal,
@@ -744,13 +746,6 @@ def ensure_profile_home(
     }
 
 
-class BobRefused(RuntimeError):
-    """A tool-capable path was asked to serve Bob, or the policy is unproven."""
-
-    def __init__(self):
-        super().__init__("not available for Bob the Builder")
-
-
 def _lock_bob_profile(profile_dir: str) -> None:
     """Remove every toolset and MCP server from Bob's config.yaml (ADR D10)."""
     import yaml
@@ -806,22 +801,57 @@ def _toolless_bob_agent():
     if tools is missing or tools or getattr(agent, "valid_tool_names", None):
         log_refusal("bob_agent", "tools_not_empty")
         raise BobRefused()
-    # Second lock: a tool call invented by the model reaches no executor.
-    agent._execute_tool_calls = _refuse_dispatch
-    agent._invoke_tool = _refuse_dispatch
+    # Second lock: a tool call invented by the model reaches no executor. An
+    # override of a method this Hermes does not have would lock nothing, so
+    # both dispatch entry points must exist before the agent is trusted.
+    if not all(callable(getattr(agent, name, None)) for name in _DISPATCHERS):
+        log_refusal("bob_agent", "dispatcher_unknown")
+        raise BobRefused()
+    for name in _DISPATCHERS:
+        setattr(agent, name, _refuse_dispatch)
     return agent
 
 
+#: Hermes' two tool entry points; the lock replaces both (see test_build_assistant_lock).
+_DISPATCHERS = ("_execute_tool_calls", "_invoke_tool")
+
+
 def check_bob_policy() -> None:
-    """Raise BobRefused unless a tool-free local agent can be built right now."""
+    """Raise BobRefused unless a tool-free local agent really answers right now.
+
+    Building the agent proves the tool list, not the model: the probe asks one
+    short question and needs a non-empty text back from the local model.
+    """
     from pib_hermes_config import profile_dir_for
 
     with hermes_home_scope(profile_dir_for(BOB_ID)):
-        _close_agent(_toolless_bob_agent())
+        agent = _toolless_bob_agent()
+        try:
+            answer = _coerce_reply(
+                agent.run_conversation(user_message="Reply with the single word OK.")
+            )
+        except BobRefused:
+            raise
+        except Exception:  # noqa: BLE001 - a silent model is "not available"
+            log_refusal("bob_agent", "model_not_answering")
+            raise BobRefused() from None
+        finally:
+            _close_agent(agent)
+    if not answer.strip():
+        log_refusal("bob_agent", "model_not_answering")
+        raise BobRefused()
 
 
-def classify_for_bob(question: str, choices: list) -> Optional[str]:
-    """The offered id the local model names for ``question``, else None."""
+MAX_CANDIDATES = 3
+
+
+def classify_for_bob(question: str, choices: list) -> list:
+    """Up to three offered ids the local model names for ``question``.
+
+    Several ids mean the question is ambiguous: the caller asks the builder
+    which one is meant. Anything the model says that is not an offered id is
+    dropped, so no model text is ever shown or acted upon.
+    """
     from pib_hermes_config import profile_dir_for
 
     allowed = {str(choice["id"]) for choice in choices}
@@ -830,8 +860,8 @@ def classify_for_bob(question: str, choices: list) -> Optional[str]:
         for choice in choices
     )
     prompt = (
-        "Pick the one book entry that answers the question. Reply with its id "
-        "only, or NONE.\n\n"
+        "Pick the book entries that answer the question. Reply with up to "
+        f"{MAX_CANDIDATES} ids separated by commas, best first, or NONE.\n\n"
         f"Entries:\n{listing}\n\nQuestion: {question}"
     )
     with hermes_home_scope(profile_dir_for(BOB_ID)):
@@ -840,7 +870,12 @@ def classify_for_bob(question: str, choices: list) -> Optional[str]:
             answer = _coerce_reply(agent.run_conversation(user_message=prompt))
         finally:
             _close_agent(agent)
-    return answer if answer in allowed else None
+    picked: list = []
+    for token in answer.replace("\n", ",").split(","):
+        token = token.strip().strip("`'\"")
+        if token in allowed and token not in picked:
+            picked.append(token)
+    return picked[:MAX_CANDIDATES]
 
 
 @contextlib.contextmanager
@@ -1877,6 +1912,11 @@ def run_turn_in_process(
     message_history: Optional[int] = None,
 ) -> str:
     """Execute a turn inside the personality's context-local Hermes home."""
+    # Bob never gets an agent turn: its chat is answered by the Flask API. The
+    # chat's owner decides, not the optional id the caller sent along; this runs
+    # before any profile, cache or agent is touched.
+    enforce_turn_owner(chat_id, personality_id)
+
     scope = contextlib.nullcontext()
     profile_dir = None
     if personality_id:
@@ -1884,11 +1924,6 @@ def run_turn_in_process(
 
         profile_dir = profile_dir_for(personality_id)
         scope = hermes_home_scope(profile_dir)
-
-    if is_bob(personality_id):
-        # Bob never gets an agent turn: its chat is answered by the Flask API.
-        log_refusal("agent_turn", "toolfree_personality")
-        raise BobRefused()
 
     with scope:
         if personality_id:
@@ -2068,7 +2103,7 @@ class HermesDaemonHandler(BaseHTTPRequestHandler):
                 logging.warning("bob classify failed: %s", type(exc).__name__)
                 self._send_json(503, {"ok": False})
                 return
-            self._send_json(200, {"ok": True, "id": picked})
+            self._send_json(200, {"ok": True, "ids": picked})
             return
 
         if path == "/profile":
@@ -2205,6 +2240,14 @@ class HermesDaemonHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(stream, bool):
             self._send_json(400, {"error": "stream must be a boolean"})
+            return
+
+        # Whatever runner is installed (warm cache, in-process, subprocess), the
+        # chat's owner is checked first. A refusal never starts the stream.
+        try:
+            enforce_turn_owner(chat_id, personality_id)
+        except BobRefused:
+            self._send_json(403, {"ok": False, "error": "not available for this chat"})
             return
 
         runner = getattr(self.server, "turn_runner", None) or _default_turn_runner

@@ -14,8 +14,22 @@ The bundle lives outside Git in ``PIB_BOOK_CATALOG_DIR``::
 ``catalog.json`` is written only after pages and pictures were checked by a
 person; this module never derives or invents content.
 
+A bundle is only taken when it is bound to a released state (ADR D12):
+
+* its commit is listed in ``APPROVED_STEPS`` together with the step ids of that
+  release (ids only, no book content). A bundle that merely agrees with itself
+  is not enough;
+* the build manifest covers BUILD-INFO.json and both EDU PDFs, and every
+  listed file matches;
+* every entry names one of the two known books;
+* the steps equal the approved sequence, and when another snapshot is loaded
+  its steps must stay an exact prefix (append only), so a stored step id never
+  changes its meaning and nothing a builder confirmed disappears.
+
 Pattern: immutable snapshot, swapped only after full validation. A broken
-refresh keeps the previous snapshot and reports ``refreshFailed``.
+refresh keeps the previous snapshot and reports ``refreshFailed``. Callers that
+need several facts (classify, then quote) hold one ``Snapshot`` and read
+everything from it, never from ``current()`` twice.
 """
 
 import hashlib
@@ -36,6 +50,29 @@ _CONTROL_FILES = (
 _ENTRY_TEXT_FIELDS = ("id", "book", "section", "excerpt")
 _IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
+#: Released book states: source commit -> approved step ids in order. A new
+#: release is added here only after its pages and pictures were checked.
+APPROVED_STEPS = {
+    "cb0190d632a7343cd7069768cf8d890372907e89": (
+        "print-head-A01-face",
+        "print-head-A03-face-plate",
+        "print-head-A04-L-side-left",
+        "print-head-A04-R-side-right",
+        "print-head-A05-mic-array-insert",
+        "print-head-A06-mic-array-knob",
+        "print-neck-A02-face-neck-clamp",
+        "wiring-neck-bricklet-2",
+        "wiring-servo-pin-map",
+        "wiring-power-supply-in-pib",
+    ),
+}
+#: The two EDU books an entry may cite, and the manifest line each one needs.
+BOOK_FILES = {
+    "print-book": "pib5_Edu_Print_Book.pdf",
+    "wiring-book": "pib5_Edu_Wiring_Book.pdf",
+}
+_REQUIRED_MANIFEST = ("BUILD-INFO.json", *BOOK_FILES.values())
+
 
 class CatalogError(Exception):
     """The bundle cannot be trusted. The message is a fixed code."""
@@ -46,6 +83,13 @@ class Snapshot(NamedTuple):
     steps: tuple
     entries: dict
     images: dict  # imageId -> (bytes, mime type)
+
+    def lookup(self, entry_id: str):
+        """``(status, entry)`` from this snapshot only; status is found or unknown."""
+        entry = self.entries.get(entry_id)
+        if entry is None:
+            return "unknown", None
+        return "found", dict(entry)
 
 
 def _read(root: str, name: str) -> bytes:
@@ -77,10 +121,18 @@ def _verified(root: str, sums: dict, name: str) -> bytes:
     return data
 
 
-def load_snapshot(root: str) -> Snapshot:
-    """Validate the whole bundle under ``root``; raises CatalogError."""
+def load_snapshot(root: str, previous: Optional[Snapshot] = None) -> Snapshot:
+    """Validate the whole bundle under ``root``; raises CatalogError.
+
+    ``previous`` is the snapshot being replaced, if any: the new steps must
+    extend its steps without removing or reordering one.
+    """
     try:
         build_sums = _checksums(root, "SHA256SUMS.txt")
+        # A partial list of hashes is not a check: the manifest must cover the
+        # build record and both EDU books, not just whatever it happens to name.
+        if any(name not in build_sums for name in _REQUIRED_MANIFEST):
+            raise CatalogError("manifest_incomplete")
         for name in build_sums:
             _verified(root, build_sums, name)
         build_info = json.loads(_read(root, "BUILD-INFO.json"))
@@ -98,6 +150,14 @@ def load_snapshot(root: str) -> Snapshot:
         source = build_info["source"]
         if not commit or source["commit"] != commit or source["dirty"] is not False:
             raise CatalogError("source_commit_mismatch")
+        approved = APPROVED_STEPS.get(commit)
+        if approved is None:
+            raise CatalogError("commit_not_approved")
+        built_books = build_info["books"]
+        if not isinstance(built_books, list) or any(
+            book not in built_books for book in BOOK_FILES
+        ):
+            raise CatalogError("books_not_built")
 
         images = {}
         for image_id, name in catalog["images"].items():
@@ -113,6 +173,8 @@ def load_snapshot(root: str) -> Snapshot:
                 for key in _ENTRY_TEXT_FIELDS
             ):
                 raise CatalogError("entry_text")
+            if entry["book"] not in BOOK_FILES:
+                raise CatalogError("entry_book")
             if type(entry["page"]) is not int or entry["page"] < 1:
                 raise CatalogError("entry_page")
             if entry["imageId"] is not None and entry["imageId"] not in images:
@@ -128,6 +190,10 @@ def load_snapshot(root: str) -> Snapshot:
             raise CatalogError("steps_invalid")
         if any(step not in entries for step in steps):
             raise CatalogError("step_unknown")
+        if steps != tuple(approved):
+            raise CatalogError("steps_not_approved")
+        if previous is not None and steps[: len(previous.steps)] != previous.steps:
+            raise CatalogError("steps_incompatible")
         return Snapshot(commit, steps, entries, images)
     except CatalogError:
         raise
@@ -163,7 +229,7 @@ class BookCatalog:
             if stamp != self._stamp:
                 self._stamp = stamp
                 try:
-                    self._snapshot = load_snapshot(root)
+                    self._snapshot = load_snapshot(root, self._snapshot)
                     self._error = None
                 except CatalogError as exc:
                     logging.error("book catalog rejected: %s", exc)
@@ -173,14 +239,15 @@ class BookCatalog:
             return self._snapshot, self._error
 
     def lookup(self, entry_id: str):
-        """``(status, entry)``; status is found, unknown or unavailable."""
+        """``(status, entry)``; status is found, unknown or unavailable.
+
+        Reads the current snapshot once. A caller that also quotes its commit
+        must use ``Snapshot.lookup`` on the snapshot it already holds.
+        """
         snapshot, _ = self.current()
         if snapshot is None:
             return "unavailable", None
-        entry = snapshot.entries.get(entry_id)
-        if entry is None:
-            return "unknown", None
-        return "found", dict(entry)
+        return snapshot.lookup(entry_id)
 
 
 catalog = BookCatalog()

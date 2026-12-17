@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 from sqlalchemy.exc import OperationalError
+from urllib.error import HTTPError
 
 from app.app import db
 from model.build_progress_model import BuildProgress
@@ -23,19 +24,43 @@ from model.personality_model import Personality
 from model.provider_model import RegistryModel
 from pib_hermes_config import profile_dir_for
 from pib_hermes_config.build_assistant import BOB_ID, BOB_NAME
-from service import bob_service, build_service, local_model_service, personality_service
+from service import (
+    bob_service,
+    book_catalog,
+    build_service,
+    local_model_service,
+    personality_service,
+)
 
 COMMIT = "c" * 40
+COMMIT_2 = "d" * 40
 BASE = "/build-assistant"
 PNG = b"\x89PNG placeholder"
+# The two EDU PDFs and the build record must be in the build manifest.
+PRINT_PDF, WIRING_PDF = "pib5_Edu_Print_Book.pdf", "pib5_Edu_Wiring_Book.pdf"
+BOOK_FILES = (PRINT_PDF, WIRING_PDF)
 
 
-def write_bundle(root: Path, *, commit: str = COMMIT, steps=("s1", "s2", "s3")):
+def write_bundle(
+    root: Path,
+    *,
+    commit: str = COMMIT,
+    steps=("s1", "s2", "s3"),
+    excerpt: str = "Placeholder",
+    manifest=None,
+    books=("print-book", "wiring-book"),
+    shape=None,
+):
+    """A bundle of placeholder text. ``shape`` is [(id, book, section, page,
+    excerpt, imageId)] for tests that need real-looking sections."""
+    if shape is not None:
+        steps = [row[0] for row in shape]
     (root / "images").mkdir(parents=True, exist_ok=True)
     (root / "images" / "a.png").write_bytes(PNG)
-    (root / "book.pdf").write_bytes(b"placeholder")
+    for name in BOOK_FILES:
+        (root / name).write_bytes(b"placeholder")
     (root / "BUILD-INFO.json").write_text(
-        json.dumps({"source": {"commit": commit, "dirty": False}})
+        json.dumps({"source": {"commit": commit, "dirty": False}, "books": list(books)})
     )
     catalog = {
         "schemaVersion": 1,
@@ -43,17 +68,31 @@ def write_bundle(root: Path, *, commit: str = COMMIT, steps=("s1", "s2", "s3")):
         "part": "head",
         "sourceCommit": commit,
         "steps": list(steps),
-        "entries": [
-            {
-                "id": step,
-                "book": "print-book" if step != "s3" else "wiring-book",
-                "section": f"Section {step}",
-                "page": number,
-                "excerpt": f"Placeholder {step}",
-                "imageId": "img-a" if step == "s1" else None,
-            }
-            for number, step in enumerate(steps, 1)
-        ],
+        "entries": (
+            [
+                {
+                    "id": step,
+                    "book": "print-book" if step != "s3" else "wiring-book",
+                    "section": f"Section {step}",
+                    "page": number,
+                    "excerpt": f"{excerpt} {step}",
+                    "imageId": "img-a" if step == "s1" else None,
+                }
+                for number, step in enumerate(steps, 1)
+            ]
+            if shape is None
+            else [
+                {
+                    "id": i,
+                    "book": book,
+                    "section": section,
+                    "page": page,
+                    "excerpt": text,
+                    "imageId": image,
+                }
+                for i, book, section, page, text, image in shape
+            ]
+        ),
         "images": {"img-a": "images/a.png"},
     }
     (root / "catalog.json").write_text(json.dumps(catalog))
@@ -66,23 +105,42 @@ def write_bundle(root: Path, *, commit: str = COMMIT, steps=("s1", "s2", "s3")):
             )
         )
 
-    sums("SHA256SUMS.txt", ["book.pdf"])
+    sums("SHA256SUMS.txt", manifest or ["BUILD-INFO.json", *BOOK_FILES])
     sums("CATALOG.sha256", ["catalog.json", "images/a.png"])
 
 
 class FakeHermes:
+    """The daemon port. ``answer`` is one id, a list of ids or None."""
+
     def __init__(self):
         self.policy = True
         self.answer = None
         self.offline = False
+        self.questions = []
+        self.during = None  # called inside classify, to change things mid-question
 
     def policy_ok(self):
         return self.policy
 
     def classify(self, question, choices):
+        self.questions.append(question)
+        if self.during:
+            self.during()
         if self.offline:
             raise ConnectionError("offline")
-        return self.answer
+        if self.answer is None:
+            return []
+        return [self.answer] if isinstance(self.answer, str) else list(self.answer)
+
+
+@pytest.fixture(autouse=True)
+def approved_release(monkeypatch):
+    """The test bundle's commit is a released state (ADR D12); real ids stay out."""
+    monkeypatch.setattr(
+        book_catalog,
+        "APPROVED_STEPS",
+        {COMMIT: ("s1", "s2", "s3"), COMMIT_2: ("s1", "s2", "s3", "s4")},
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -109,14 +167,19 @@ def hermes(monkeypatch):
 
 
 @pytest.fixture()
-def local_model(monkeypatch):
-    """qwen-fast installed, and a daemon that writes a locked profile."""
+def local_model(app, monkeypatch):
+    """qwen-fast installed and listed, and a daemon that writes a locked profile.
+
+    Bob only reads the registry row; the normal model listing makes it, so the
+    fixture does the same once.
+    """
     monkeypatch.setenv("PIB_OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-    monkeypatch.setattr(
-        local_model_service,
-        "fetch_tags",
-        lambda: {"models": [{"name": "qwen-fast:latest"}]},
-    )
+    tags = lambda: {"models": [{"name": "qwen-fast:latest"}]}  # noqa: E731
+    monkeypatch.setattr(local_model_service, "fetch_tags", tags)
+    monkeypatch.setattr(bob_service, "_fetch_tags", tags)
+    with app.app_context():
+        local_model_service.ensure_row()
+        db.session.commit()
     calls = []
 
     def provision(personality_id, **kwargs):
@@ -281,7 +344,7 @@ def test_broken_refresh_keeps_the_previous_snapshot(client, books):
     assert {"component": "book", "code": "refreshFailed"} in body["errors"]
 
 
-@pytest.mark.parametrize("damaged", ["book.pdf", "images/a.png", "catalog.json"])
+@pytest.mark.parametrize("damaged", [PRINT_PDF, "images/a.png", "catalog.json"])
 def test_unverified_bundle_is_not_loaded(client, books, damaged):
     (books / damaged).write_bytes(b"tampered")
     client.post(f"{BASE}/start")
@@ -324,25 +387,146 @@ def test_missing_profile_despite_create_means_unavailable(client, monkeypatch):
     assert {"component": "bob", "code": "profile_missing"} in body["errors"]
 
 
+def registry_rows(app):
+    with app.app_context():
+        return [
+            (m.id, m.api_name, m.provider_id, m.provider.endpoint_base)
+            for m in RegistryModel.query.order_by(RegistryModel.id).all()
+        ]
+
+
+class Reply:
+    def __init__(self, document):
+        self._body = json.dumps(document).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self):
+        return self._body
+
+
+class Wire:
+    """The daemon's wire: records every request, answers like a daemon or fails."""
+
+    def __init__(self):
+        self.sent = []
+        self.reply = {"ok": True, "ids": []}
+        self.status = None  # an HTTP status to fail with, e.g. 302
+
+    def open(self, request, timeout=None):
+        self.sent.append(request.full_url)
+        if self.status:
+            raise HTTPError(request.full_url, self.status, "x", {}, None)
+        return Reply(self.reply)
+
+
+@pytest.fixture()
+def wire(client, monkeypatch):
+    """The real ``DaemonModel`` over a recording wire instead of FakeHermes."""
+    fake = Wire()
+    monkeypatch.setattr(bob_service, "model_port", bob_service.DaemonModel(opener=fake))
+    return fake
+
+
 @pytest.mark.parametrize(
     "case,code",
     [
         ("offline", "model_offline"),
         ("external", "model_not_local"),
+        ("lan", "model_not_local"),
         ("policy", "policy_unverified"),
+        ("no_answer", "policy_unverified"),
+        ("redirect", "policy_unverified"),
+        ("row_missing", "model_missing"),
+        ("provider_differs", "model_provider_mismatch"),
+        ("provider_has_key", "model_provider_mismatch"),
+        ("profile_other_route", "profile_policy_changed"),
+        ("daemon_lan", "daemon_not_local"),
     ],
 )
-def test_bob_fails_closed(app, client, hermes, monkeypatch, case, code):
+def test_bob_fails_closed_without_repair_or_foreign_send(
+    app, client, wire, monkeypatch, case, code
+):
     client.post(f"{BASE}/start")
+    # The proof of the start request is not reused: a fresh port per case.
+    monkeypatch.setattr(bob_service, "model_port", bob_service.DaemonModel(opener=wire))
+    fetched = []
+    tags = lambda: fetched.append(1) or {
+        "models": [{"name": "qwen-fast:latest"}]
+    }  # noqa: E731
+    monkeypatch.setattr(bob_service, "_fetch_tags", tags)
+    wire.sent.clear()
     if case == "offline":
-        monkeypatch.setattr(local_model_service, "fetch_tags", lambda: {"models": []})
+        monkeypatch.setattr(bob_service, "_fetch_tags", lambda: {"models": []})
     elif case == "external":
         monkeypatch.setenv("PIB_OLLAMA_BASE_URL", "https://models.example.com")
+    elif case == "lan":
+        # A private address proves nothing about which machine answers.
+        monkeypatch.setenv("PIB_OLLAMA_BASE_URL", "http://192.168.1.50:11434")
+    elif case == "policy":
+        wire.reply = {"ok": False}  # the daemon's real probe got no model answer
+    elif case == "no_answer":
+        wire.reply = {}
+    elif case == "redirect":
+        wire.status = 302
+    elif case == "row_missing":
+        with app.app_context():
+            RegistryModel.query.filter_by(api_name="qwen-fast").delete()
+            db.session.commit()
+    elif case == "provider_differs":
+        with app.app_context():
+            row = RegistryModel.query.filter_by(api_name="qwen-fast").one()
+            row.provider.endpoint_base = "http://localhost:11434/v1"
+            db.session.commit()
+    elif case == "provider_has_key":
+        with app.app_context():
+            row = RegistryModel.query.filter_by(api_name="qwen-fast").one()
+            row.provider.credential_ref = "key-1"
+            db.session.commit()
+    elif case == "profile_other_route":
+        config = Path(profile_dir_for(BOB_ID)) / "config.yaml"
+        config.write_text(
+            config.read_text().replace("host.docker.internal", "localhost")
+        )
     else:
-        hermes.policy = False
+        monkeypatch.setenv("PIB_HERMES_DAEMON_URL", "http://192.168.1.9:8088")
+    before = registry_rows(app)
     body = state(client)
     assert body["bobId"] is None
     assert {"component": "bob", "code": code} in body["errors"]
+    # Nothing went to a foreign address, nothing in the registry was repaired.
+    assert all(url.startswith("http://hermes-daemon:8088/") for url in wire.sent)
+    assert registry_rows(app) == before
+    if case in ("lan", "external"):
+        assert fetched == []  # the foreign route is not even asked
+    if case == "daemon_lan":
+        assert wire.sent == []  # the question is not sent to a foreign daemon
+
+
+def test_question_goes_only_to_the_checked_daemon(client, wire, monkeypatch):
+    chat = bob_chat(client)
+    wire.reply = {"ok": True, "ids": ["s2"]}
+    assert "Section s2" in say(client, chat, "Was ist mit dem zweiten Teil?")
+    assert wire.sent[-1] == "http://hermes-daemon:8088/bob/classify"
+    monkeypatch.setenv("PIB_HERMES_DAEMON_URL", "http://10.0.0.5:8088")
+    before = len(wire.sent)
+    assert "nicht verfügbar" in say(client, chat, "Noch eine Frage?")
+    assert len(wire.sent) == before
+
+
+def test_policy_proof_is_remembered_briefly_not_forever(client, wire):
+    clock = {"now": 0.0}
+    timed = bob_service.DaemonModel(opener=wire, clock=lambda: clock["now"])
+    wire.sent.clear()
+    assert timed.policy_ok() and timed.policy_ok()
+    assert len(wire.sent) == 1
+    clock["now"] = 61.0
+    wire.reply = {"ok": False}
+    assert timed.policy_ok() is False and len(wire.sent) == 2
 
 
 def test_protection_values_cannot_be_changed(app, client, caplog):
@@ -418,7 +602,7 @@ def test_chat_answers_come_from_the_catalogue_only(client, hermes, books):
     assert "/api/build-assistant/images/img-a" in reply
     hermes.answer = "s3"
     reply = say(client, chat, "Wie verkabele ich den Nacken?")
-    assert "Verkabelungsbuch" in reply and "kein Bild" in reply
+    assert "Verkabelungsbuch" in reply and "kein separates Bild" in reply
     hermes.answer = "<move_motor>"
     assert "weiß ich nicht" in say(client, chat, "Und der Arm?")
     assert "EDU" in say(client, chat, "Wie verkabele ich das bei pro?")
@@ -436,7 +620,7 @@ def test_chat_refuses_movement(client, caplog):
 
 
 def test_chat_says_when_the_book_is_not_loaded(client, books):
-    (books / "book.pdf").write_bytes(b"tampered")
+    (books / PRINT_PDF).write_bytes(b"tampered")
     chat = bob_chat(client)
     assert "nicht geladen" in say(client, chat, "Was drucke ich zuerst?")
 

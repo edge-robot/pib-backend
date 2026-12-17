@@ -1,22 +1,54 @@
 """Bob's fixed identity and safety rules (ADR D10).
 
-Shared by the Flask API, the Hermes daemon and the voice node, so that all of
-them decide "is this Bob?" from the same reserved UUID and never from a name,
-a model flag or a profile file that could be edited.
+Shared by the Flask API, the Hermes daemon, the agent client and the voice
+node, so that all of them decide "is this Bob?" from the same reserved UUID and
+never from a name, a model flag or a profile file that could be edited.
 
-Pattern: policy module without I/O apart from the refusal log.
+Three rules live here because every caller must apply them the same way:
+
+* ``enforce_turn_owner``: the chat's owner is read from the API for every agent
+  turn. A caller-supplied personality id is a claim, never the proof.
+* ``is_local_url`` / ``is_daemon_url``: only fixed, named routes count as
+  "this device". A private IP address proves nothing about which machine
+  answers, so addresses are not accepted.
+* ``local_opener``: requests to those routes ignore proxy settings and never
+  follow a redirect, so a verified route cannot hand the question elsewhere.
+
+Pattern: policy module; its only I/O is the refusal log and the owner lookup.
 """
 
-import ipaddress
+import json
 import logging
+import os
+import urllib.error
+import urllib.request
 import uuid
-from urllib.parse import urlparse
+from typing import Callable, Optional
+from urllib.parse import quote, urlparse
 
 #: Reserved personality id. Changing it would orphan the protected profile.
 BOB_ID = "b0bb0000-0000-4000-8000-00000000b0bb"
 BOB_NAME = "Bob the Builder"
+BOB_DESCRIPTION = (
+    "Bauhilfe für den pib-Kopf (EDU): zeigt Schritte aus den lokal geladenen "
+    "EDU-Büchern und merkt sich den Baufortschritt. Bewegt keine Hardware."
+)
+
+#: Compose names of this device's model host (Ollama) and of the daemon, and
+#: their fixed ports. Anything else is "not local" for Bob.
+MODEL_HOSTS = ("localhost", "127.0.0.1", "::1", "host.docker.internal")
+MODEL_PORT = 11434
+DAEMON_HOSTS = ("hermes-daemon", "localhost", "127.0.0.1", "::1")
+DAEMON_PORT = 8088
 
 _LOGGER = logging.getLogger("pib.build_assistant")
+
+
+class BobRefused(RuntimeError):
+    """A tool-capable path was asked to serve Bob, or the policy is unproven."""
+
+    def __init__(self):
+        super().__init__("not available for Bob the Builder")
 
 
 def is_bob(personality_id) -> bool:
@@ -39,13 +71,94 @@ def log_refusal(operation: str, reason: str) -> str:
     return operation_id
 
 
-def is_local_url(url) -> bool:
-    """True when ``url`` stays on this device or a private address."""
-    host = (urlparse(str(url or "")).hostname or "").lower()
-    if host in ("localhost", "host.docker.internal"):
-        return True
+def _fixed_route(url, hosts: tuple, port: int, paths: tuple) -> bool:
     try:
-        address = ipaddress.ip_address(host)
+        parts = urlparse(str(url or ""))
+        host = (parts.hostname or "").lower()
+        return (
+            parts.scheme == "http"
+            and host in hosts
+            and parts.port == port
+            and not parts.username
+            and not parts.password
+            and not parts.query
+            and parts.path.rstrip("/") in paths
+        )
     except ValueError:
         return False
-    return address.is_loopback or address.is_private
+
+
+def is_local_url(url) -> bool:
+    """True only for the device's own model route (compose host name, Ollama port)."""
+    return _fixed_route(url, MODEL_HOSTS, MODEL_PORT, ("", "/v1"))
+
+
+def is_daemon_url(url) -> bool:
+    """True only for the device's own Hermes daemon (compose name, daemon port)."""
+    return _fixed_route(url, DAEMON_HOSTS, DAEMON_PORT, ("",))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def local_opener() -> urllib.request.OpenerDirector:
+    """An opener without proxies and without redirects, for verified routes only."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+class OwnerLookupFailed(Exception):
+    """The API could not say who owns a chat; the answer is not "nobody"."""
+
+
+def lookup_chat_owner(chat_id: str) -> Optional[str]:
+    """The personality id that owns ``chat_id``, or None for an unknown chat.
+
+    Raises OwnerLookupFailed for every other outcome (API away, error status,
+    redirect, bad document): an unclear owner must never read as "not Bob".
+    """
+    base = os.environ.get("FLASK_API_BASE_URL", "http://flask-app:5000").rstrip("/")
+    url = f"{base}/voice-assistant/chat/{quote(str(chat_id), safe='')}/owner"
+    try:
+        with local_opener().open(url, timeout=3) as response:
+            owner = json.loads(response.read().decode("utf-8")).get("personalityId")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise OwnerLookupFailed(str(exc.code)) from exc
+    except (OSError, ValueError, AttributeError) as exc:
+        raise OwnerLookupFailed(type(exc).__name__) from exc
+    if not isinstance(owner, str) or not owner:
+        raise OwnerLookupFailed("bad_document")
+    return owner
+
+
+def enforce_turn_owner(
+    chat_id,
+    personality_id,
+    lookup: Optional[Callable[[str], Optional[str]]] = None,
+) -> None:
+    """Raise BobRefused unless this agent turn may run (ADR D10).
+
+    Every agent turn is bound to the chat's owner, read fresh from the API:
+    a missing or different ``personality_id`` cannot hide a Bob chat, and a
+    Bob claim cannot borrow somebody else's chat. Agent turns never serve Bob,
+    so an owner or claim of Bob is refused whatever the other side says. An
+    owner that cannot be read is refused too (fail closed). The log line has a
+    reason code and an operation id, no chat id and no text.
+    """
+    if is_bob(personality_id):
+        log_refusal("agent_turn", "toolfree_personality")
+        raise BobRefused()
+    try:
+        owner = (lookup or lookup_chat_owner)(str(chat_id))
+    except Exception:  # noqa: BLE001 - any doubt about the owner means closed
+        log_refusal("agent_turn", "owner_unverified")
+        raise BobRefused() from None
+    if is_bob(owner):
+        log_refusal(
+            "agent_turn",
+            "owner_mismatch" if personality_id else "owner_missing_claim",
+        )
+        raise BobRefused()
