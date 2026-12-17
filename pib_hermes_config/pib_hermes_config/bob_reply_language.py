@@ -57,7 +57,9 @@ _NEUTRAL = frozenset(
     "bin was die also pins pin cerebra an".split()
 )
 
-_TOKEN = re.compile(r"[a-zäöüß]+")
+# Whole words only: letters not glued to a digit, underscore or an "A-01" style
+# number, so a part id such as A01 or A-01 never yields the cue "a".
+_TOKEN = re.compile(r"(?<![\w])(?<!\d-)[a-zäöüß]+(?![\w])(?!-\d)")
 _UMLAUT = re.compile(r"[äöüß]")
 
 # Complete localized commands (the phrases Bob advertises and the parser
@@ -109,7 +111,9 @@ def clear_language(text: str) -> Optional[Language]:
     if command:
         return command
     tokens = [t for t in _TOKEN.findall(words) if t not in _NEUTRAL]
-    de = sum(1 for t in tokens if t in _DE_WORDS) + len(_UMLAUT.findall(words))
+    # Umlauts count only inside whole words, never inside identifiers.
+    umlauts = sum(len(_UMLAUT.findall(t)) for t in tokens if t not in _DE_WORDS)
+    de = sum(1 for t in tokens if t in _DE_WORDS) + umlauts
     en = sum(1 for t in tokens if t in _EN_WORDS)
     # A single umlaut inside an unknown word is still a German letter, but a
     # text with English cues next to it is a mix and stays unclear.
@@ -152,9 +156,46 @@ _LANGUAGE_REQUEST = re.compile(
 )
 
 
+# Explicit request forms for any language, listed or not: "reply in Korean",
+# "Bitte antworte auf Japanisch". The verb must be a speaking verb and the word
+# after the preposition must not be an ordinary word, so "answer in short" or
+# "Wie spreche ich den Servo an" stay build questions.
+_REQUEST_VERB = (
+    r"(?:reply|respond|answer|speak|talk|switch|translate|antwort\w*|sprich\w*|"
+    r"sprech\w*|rede\w*|wechsle\w*|übersetz\w*|schreib\w*|write)"
+)
+_ORDINARY_AFTER_PREPOSITION = frozenset(
+    "detail details short brief full steps step order total german english "
+    "kurz kürze ausführlich einfach einfachen simple simply words sätzen "
+    "stichpunkten bullets list liste ruhe ordnung reihenfolge zukunft".split()
+)
+_GENERIC_REQUEST = re.compile(
+    rf"\b{_REQUEST_VERB}\b(?:\s+\w+){{0,3}}?\s+(?:in|auf|to|into|nach|ins)\s+"
+    rf"(?:(?:the|das|die)\s+)?([^\W\d_]+)\b(?:\s+(?:language|sprache))?(?!\s*[-\d])"
+    rf"|\b(?:change|switch|wechsel\w*|änder\w*|stell\w*)\b[^.!?]*\b(?:language|sprache)\b"
+    rf"|\b(?:in|auf)\s+([^\W\d_]+)\s+(?:language|sprache)\b"
+)
+
+
+def _generic_language_request(words: str) -> bool:
+    for match in _GENERIC_REQUEST.finditer(words):
+        target = match.group(1)
+        if target is None:  # the "language"/"sprache" noun forms name no word
+            return True
+        if (
+            target not in _ORDINARY_AFTER_PREPOSITION
+            and target not in _DE_WORDS
+            and target not in _EN_WORDS
+            and target not in _NEUTRAL
+        ):
+            return True
+    return False
+
+
 def asks_for_a_language(text: str) -> bool:
     """True when the text asks Bob to use some language."""
-    return bool(_LANGUAGE_REQUEST.search(_normal(text)))
+    words = _normal(text)
+    return bool(_LANGUAGE_REQUEST.search(words)) or _generic_language_request(words)
 
 
 # --- the chat node's own lines ------------------------------------------

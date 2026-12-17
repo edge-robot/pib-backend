@@ -706,13 +706,86 @@ def test_a_clear_german_question_after_an_english_turn_is_answered_in_german(
     assert state(client)["last"] is None
 
 
+# --- review-002 finding 1: part ids are not words ---------------------------
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("A01", None),
+        ("a01", None),
+        ("A-01", None),
+        ("Wie drucke ich A01?", "de"),
+        ("How do I print A01?", "en"),
+        ("A01 B02 C03", None),
+        ("servo_a", None),
+        ("Where is a servo?", "en"),
+    ],
+)
+def test_part_identifiers_yield_no_language_cue(text, expected):
+    assert clear_language(text) == expected
+
+
+def test_part_id_never_overrides_the_history_or_the_clear_part():
+    assert reply_language("A01", ["Wie ist der Stand?"]) == "de"
+    assert reply_language("A01", ["Where are we?"]) == "en"
+    assert reply_language("Wie drucke ich A01?", ["Where are we?"]) == "de"
+    assert reply_language("How do I print A01?", ["Wie ist der Stand?"]) == "en"
+
+
+# --- review-002 finding 2: explicit requests for any language ---------------
+
+
+@pytest.mark.parametrize(
+    "text,marker",
+    [
+        ("Please reply in Korean", "German or in English"),
+        ("Bitte antworte auf Japanisch", "Deutsch oder Englisch"),
+        ("Could you answer in Swahili?", "German or in English"),
+        ("Kannst du auf Türkisch antworten?", "Deutsch oder Englisch"),
+        ("Please change the language", "German or in English"),
+    ],
+)
+def test_explicit_language_requests_get_help_without_model_or_progress(
+    client, hermes, text, marker
+):
+    chat = bob_chat(client)
+    before = list(hermes.questions)
+    assert marker in ask(client, chat, text)
+    assert hermes.questions == before
+    started = state(client)
+    assert started["last"] is None and started["next"]["id"] == "s1"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Answer in detail how to print the head",
+        "Wie spreche ich den Servo an?",
+        "How do I write to the servo?",
+        "Where are we?",
+        "Wie drucke ich A01?",
+    ],
+)
+def test_ordinary_questions_are_not_language_requests(text):
+    from pib_hermes_config.bob_reply_language import asks_for_a_language
+
+    assert not asks_for_a_language(text)
+
+
 # --- review-001 finding 4: stable designation, exact excerpt ----------------
 
 
 def _visible(block: str) -> str:
     """What a Markdown reader shows for the block: undo the escapes and breaks."""
-    text = re.sub(r"\\([\\`*_\[\]<>~|&+\-#.)])", r"\1", block)
-    return text.replace("  \n", "\n")
+    out = ""
+    for paragraph in block.split("\n\n"):
+        if paragraph == "&nbsp;":  # one extra blank line of the page
+            out += "\n"
+            continue
+        text = re.sub(r"\\([\\`*_\[\]<>~|&+\-#.)])", r"\1", paragraph)
+        out += ("\n\n" if out else "") + text.replace("  \n", "\n")
+    return out
 
 
 PAGE_TEXT = (
@@ -721,6 +794,8 @@ PAGE_TEXT = (
     "- minus\n"
     "# not a heading\n"
     "1. not a list\n"
+    "\n"
+    "\n"
     "\n"
     "Switch pib on and oﬀ, check ﬁrst, ﬂat ﬃ ﬄ\n"
     "*bold* _it_ `code` [x](y) <b> a&amp;b | c ~d~\n"
@@ -733,7 +808,8 @@ def test_excerpt_shows_exact_page_text_multiline_ligatures_and_markdown():
 
     shown = _plain_excerpt(PAGE_TEXT)
     # Two paragraphs, as the page has; lines inside stay lines (hard breaks).
-    first, second = shown.split("\n\n")
+    first, marker, marker2, second = shown.split("\n\n")
+    assert marker == marker2 == "&nbsp;"  # the page's 2 extra blank lines
     assert first.count("  \n") == 4 and second.count("  \n") == 2
     # Safe escaping kept: no unescaped Markdown-sensitive start or character.
     assert "\\+ · servo" in first and "\\- minus" in first
@@ -750,9 +826,13 @@ def test_excerpt_line_endings_and_blank_runs_do_not_change_the_text():
 
     unix = "a\nb\n\n\nc"
     assert _plain_excerpt("a\r\nb\r\n\r\n   \r\nc") == _plain_excerpt(unix)
-    assert _plain_excerpt("a\rb\r\rc") == _plain_excerpt(unix)
-    assert _plain_excerpt(unix) == "a  \nb\n\nc"
+    assert _plain_excerpt("a\rb\r\r\rc") == _plain_excerpt(unix)
+    # The two blank lines of the page stay: one break plus one visible blank.
+    assert _plain_excerpt(unix) == "a  \nb\n\n&nbsp;\n\nc"
+    assert _visible(_plain_excerpt(unix)) == unix
     assert _plain_excerpt("") == "" and _plain_excerpt("\n \n") == ""
+    # Leading and trailing blank lines are not part of the quote.
+    assert _visible(_plain_excerpt("\n\na\n\n\n\nb\n\n")) == "a\n\n\n\nb"
 
 
 def test_card_quotes_the_same_excerpt_and_book_designation_in_both_languages():
@@ -770,6 +850,10 @@ def test_card_quotes_the_same_excerpt_and_book_designation_in_both_languages():
     quoted = _plain_excerpt(PAGE_TEXT)
     # The quoted block is identical; only the labels around it are localized.
     assert de.startswith(quoted) and en.startswith(quoted)
+    # Decoded, the visible quote is the original multiline fixture in both languages.
+    for text in (de, en):
+        assert _visible(text[: len(quoted)]) == PAGE_TEXT.strip("\n")
+    assert "\n\n\n" not in quoted
     assert "Wiring book" in de and "Wiring book" in en
     assert "Verkabelungsbuch" not in de
     assert "Quelle:" in de and "Source:" in en

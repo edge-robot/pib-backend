@@ -126,13 +126,25 @@ def _plain_excerpt(excerpt: str) -> str:
     else changes: ligatures (U+FB00..FB04) and every word stay as the page has
     them, so a quote can be compared with the book character for character.
     """
-    blocks, current = [], []
+    blocks, current, blanks = [], [], 0
     for line in _LINE_BREAK.split(excerpt):
         if line.strip():
-            current.append(_escape_line(line))
-        elif current:
-            blocks.append("  \n".join(current))
-            current = []
+            if current:
+                current.append(_escape_line(line))
+                continue
+            if blocks:
+                # Markdown folds a run of blank lines into one paragraph break,
+                # so each blank line after the first is its own "&nbsp;"
+                # paragraph (a literal "&" in the page is escaped, so the
+                # marker is unambiguous). Internal blank lines stay visible.
+                blocks.extend(["&nbsp;"] * (blanks - 1))
+            current = [_escape_line(line)]
+            blanks = 0
+        else:
+            if current:
+                blocks.append("  \n".join(current))
+                current = []
+            blanks += 1
     if current:
         blocks.append("  \n".join(current))
     return "\n\n".join(blocks)
