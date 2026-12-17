@@ -43,9 +43,36 @@ MOTION_REPLY = (
 )
 
 
+_LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl"})
+_INLINE_MARKDOWN = re.compile(r"([\\`*_\[\]<>~|])")
+_LINE_START_MARKDOWN = re.compile(r"^(?:([+\-#])|(\d+)([.)]))")
+
+
+def _plain_excerpt(excerpt: str) -> str:
+    """Book text as a chat message that shows exactly what the page says.
+
+    The excerpt is plain page text, but the chat renders Markdown: a line like
+    "+ · servo voltage" would turn into a bullet and single line breaks would
+    collapse. So every line becomes its own paragraph with Markdown characters
+    escaped. PDF ligatures (U+FB00..FB04) become letters; wording is untouched.
+    """
+    lines = []
+    for line in excerpt.translate(_LIGATURES).splitlines():
+        line = _INLINE_MARKDOWN.sub(r"\\\1", line.strip())
+        line = _LINE_START_MARKDOWN.sub(
+            lambda m: (
+                f"\\{m.group(1)}" if m.group(1) else f"{m.group(2)}\\{m.group(3)}"
+            ),
+            line,
+        )
+        if line:
+            lines.append(line)
+    return "\n\n".join(lines)
+
+
 def _card_text(card: dict, commit: str) -> str:
     lines = [
-        card["excerpt"],
+        _plain_excerpt(card["excerpt"]),
         f"Quelle: {BOOKS.get(card['book'], card['book'])}, Abschnitt "
         f"{card['section']}, Seite {card['page']} (Stand {commit[:8]})",
     ]

@@ -462,3 +462,26 @@ def test_profile_written_by_the_daemon_passes_the_api_check(
     monkeypatch.setattr(personality_service, "_provision_profile", daemon)
     body = client.post(f"{BASE}/start").get_json()
     assert body["bobId"] == BOB_ID, body["errors"]
+
+
+def test_book_text_is_shown_as_written_not_as_markdown():
+    """Found with the real bundle: '+ · servo voltage' became a bullet."""
+    from service.build_chat_service import _plain_excerpt
+
+    shown = _plain_excerpt(
+        "S · signal · yellow wire\n+ · servo voltage · red wire\n"
+        "− · ground\n- minus\n# head\n1. one\n2) two\n"
+        "Rotate X -90° 1× *a* _b_ `c` [d] <e>\n"
+        "how to switch pib on and oﬀ, check ﬁrst\n\n"
+    )
+    assert shown.split("\n\n") == [
+        "S · signal · yellow wire",
+        "\\+ · servo voltage · red wire",
+        "− · ground",
+        "\\- minus",
+        "\\# head",
+        "1\\. one",
+        "2\\) two",
+        "Rotate X -90° 1× \\*a\\* \\_b\\_ \\`c\\` \\[d\\] \\<e\\>",
+        "how to switch pib on and off, check first",
+    ]
