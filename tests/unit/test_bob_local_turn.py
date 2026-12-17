@@ -1492,3 +1492,49 @@ def test_an_eva_turn_never_runs_bobs_language_helpers(wiring, monkeypatch):
     assert w.stored() == [QUESTION, "NOT OK"]
     assert [e[1] for e in w.dispatches()] == ["hermes"]
     w.goal.abort.assert_not_called()
+
+
+def test_a_normal_eva_turn_routes_and_converts_as_on_main_without_bobs_helpers(
+    wiring, monkeypatch
+):
+    """review-001 finding 5: Eva's model path and converter, positively.
+
+    Eva's turn runs through the node's real _execute_chat_turn with the model
+    stubbed. The model route (one hermes dispatch, nothing local, cloud or
+    direct), the stored lines and the converter output are what main gives;
+    hermes_daemon.py is not in this branch's diff, so its outputs below are
+    main's. Any call of a Bob language helper fails the test.
+    """
+    from pib_hermes_config import bob_reply_language as rules
+    import voice_assistant.chat_hermes_mixin as mixin
+    from service import bob_language as flask_language
+
+    def boom(*_a, **_k):
+        raise AssertionError("Bob's language helper ran for Eva")
+
+    for name in ("clear_language", "reply_language", "node_message"):
+        monkeypatch.setattr(mixin, name, boom)
+        monkeypatch.setattr(rules, name, boom)
+    for name in ("clear_language", "reply_language", "render", "asks_for_a_language"):
+        monkeypatch.setattr(flask_language, name, boom)
+
+    w = wiring
+    w.state.owner = EVA_ID
+    w.state.chat_personality = EVA_ID
+    w.eva_tokens = ["Hallo! ", "Das ist ", "Evas Antwort."]
+    routed = []
+    original = w.node._stream_hermes_turn
+    w.node._stream_hermes_turn = lambda **kw: (routed.append(sorted(kw)), original(**kw))[1]
+    w.run()
+
+    # Same route as on main: exactly one hermes dispatch, no Bob route.
+    assert [e[1] for e in w.dispatches()] == ["hermes"] and len(routed) == 1
+    # Her reply is stored exactly as streamed; her question is stored as asked.
+    assert w.stored() == [QUESTION, "Hallo! Das ist Evas Antwort."]
+    w.goal.abort.assert_not_called()
+    w.goal.succeed.assert_called_once()
+    # The converter gives main's output for German, English and error-looking text.
+    assert hermes_daemon._coerce_reply("Hallo, Welt") == "Hallo, Welt"
+    assert hermes_daemon._coerce_reply("Hello, world") == "Hello, world"
+    assert hermes_daemon._coerce_reply({"final_response": "Schritt 1"}) == "Schritt 1"
+    assert hermes_daemon._coerce_reply({"final_response": "Error: no"}) == "Error: no"

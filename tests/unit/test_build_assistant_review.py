@@ -232,7 +232,7 @@ def test_documentation_state_names_source_books_and_limits(client, shaped, books
     chat = bob_chat(client)
     reply = say(client, chat, "Welchen Stand hat die Dokumentation?")
     assert COMMIT[:8] in reply and "5 Schritten" in reply
-    assert "Druckbuch" in reply and "Verkabelungsbuch" in reply
+    assert "Print book" in reply and "Wiring book" in reply
     assert "Pro oder Expert" in reply and "Montageschritte" in reply
     (books / "catalog.json").write_text("{ truncated")
     assert "vorherigen Stand" in say(

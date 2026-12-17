@@ -41,8 +41,13 @@ from service.bob_language import (
 )
 from service.book_catalog import catalog
 
-# Book id -> template key of its label; unknown ids are shown as they are.
-BOOK_LABELS = {"print-book": "book_print", "wiring-book": "book_wiring"}
+# Book id -> its one designation. The books are English, so the name is not
+# translated: a citation must name the same book in both languages. Unknown ids
+# are shown as they are. Only the labels around it ("Quelle"/"Source") change.
+BOOK_DESIGNATIONS = {"print-book": "Print book", "wiring-book": "Wiring book"}
+
+# Only these break lines (not U+2028, U+000B, U+000C ... which splitlines would add).
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
 
 _MAYBE_CONFIRM = re.compile(r"\b(erledigt|fertig|abgeschlossen|done|bestätig\w*)\b")
 _STATUS = re.compile(
@@ -99,8 +104,7 @@ _REAL_WORDS = frozenset(
     {"schritte", "schritten", "schrittes", "start", "starte", "fertige", "fertigen"}
 )
 
-_LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl"})
-_INLINE_MARKDOWN = re.compile(r"([\\`*_\[\]<>~|])")
+_INLINE_MARKDOWN = re.compile(r"([\\`*_\[\]<>~|&])")
 _LINE_START_MARKDOWN = re.compile(r"^(?:([+\-#])|(\d+)([.)]))")
 
 
@@ -117,27 +121,33 @@ def _plain_excerpt(excerpt: str) -> str:
 
     The excerpt is plain page text, but the chat renders Markdown: a line like
     "+ · servo voltage" would turn into a bullet and single line breaks would
-    collapse. So every line becomes its own paragraph with Markdown characters
-    escaped. PDF ligatures (U+FB00..FB04) become letters; wording is untouched.
+    collapse. So Markdown characters are escaped, a single line break becomes a
+    hard break (two spaces), and a blank line stays a paragraph break. Nothing
+    else changes: ligatures (U+FB00..FB04) and every word stay as the page has
+    them, so a quote can be compared with the book character for character.
     """
-    lines = [
-        _escape_line(line)
-        for line in excerpt.translate(_LIGATURES).splitlines()
-        if line.strip()
-    ]
-    return "\n\n".join(lines)
+    blocks, current = [], []
+    for line in _LINE_BREAK.split(excerpt):
+        if line.strip():
+            current.append(_escape_line(line))
+        elif current:
+            blocks.append("  \n".join(current))
+            current = []
+    if current:
+        blocks.append("  \n".join(current))
+    return "\n\n".join(blocks)
 
 
 def _first_line(excerpt: str) -> str:
-    for line in excerpt.translate(_LIGATURES).splitlines():
+    for line in _LINE_BREAK.split(excerpt):
         if line.strip():
             return _escape_line(line)
     return ""
 
 
-def _book(lang: Language, book_id: str) -> str:
-    key = BOOK_LABELS.get(book_id)
-    return render(lang, key) if key else book_id
+def _book(book_id: str) -> str:
+    """One designation per book, the same in German and English (citation identity)."""
+    return BOOK_DESIGNATIONS.get(book_id, book_id)
 
 
 def _source(lang: Language, card: dict, commit: str) -> str:
@@ -145,7 +155,7 @@ def _source(lang: Language, card: dict, commit: str) -> str:
     return render(
         lang,
         "source",
-        book=_book(lang, card["book"]),
+        book=_book(card["book"]),
         section=card["section"],
         page=card["page"],
         commit=commit[:8],
@@ -298,7 +308,7 @@ def _head_overview(lang: Language, state: dict, snapshot) -> str:
 def _documentation(lang: Language, state: dict, snapshot, book_error) -> str:
     """Which books and which source state the answers rest on."""
     books = ", ".join(
-        sorted({_book(lang, e["book"]) for e in snapshot.entries.values()})
+        sorted({_book(e["book"]) for e in snapshot.entries.values()})
     )
     text = f"{_progress_line(lang, state, snapshot)}\n\n" + render(
         lang,
@@ -317,7 +327,7 @@ def _ask_which(lang: Language, candidates: list) -> str:
         render(
             lang,
             "ask_which_item",
-            book=_book(lang, e["book"]),
+            book=_book(e["book"]),
             section=e["section"],
             page=e["page"],
         )

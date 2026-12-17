@@ -116,7 +116,7 @@ def test_render_has_two_templates_per_key_with_equal_placeholders():
     validate_templates(bob_language._TEMPLATES)
     assert bob_language.KEYS == set(bob_language._TEMPLATES)
     for key, (german, english) in bob_language._TEMPLATES.items():
-        assert german != english or key in {"book_print"}, key
+        assert german != english, key
 
 
 def test_template_validation_rejects_broken_tables():
@@ -222,7 +222,8 @@ def test_one_question_in_both_languages_quotes_the_same_page(client, hermes):
         == f_en["images"]
         == [f"/api/build-assistant/images/img-a?v={COMMIT[:8]}"]
     )
-    assert f_de["labels"] == ["Druckbuch"] and f_en["labels"] == ["Print book"]
+    # One stable designation: the citation names the same book in both languages.
+    assert f_de["labels"] == f_en["labels"] == ["Print book"]
     assert f_de["captions"] == ["Bild zu Seite 1"]
     assert f_en["captions"] == ["Picture for page 1"]
     # The excerpt is the book's text, character for character, in both.
@@ -245,7 +246,8 @@ def test_missing_picture_note_and_wiring_label_in_both_languages(client, hermes)
     hermes.answer = "s3"
     de = ask(client, chat, "Wie verkabele ich den Nacken?")
     en = ask(client, chat, "How do I wire the neck?")
-    assert "Verkabelungsbuch" in de and "kein separates Bild" in de
+    assert "Wiring book" in de and "kein separates Bild" in de
+    assert "Verkabelungsbuch" not in de
     assert "Wiring book" in en and "no separate picture" in en
     assert facts(de)["source"] == facts(en)["source"]
     assert facts(de)["images"] == facts(en)["images"] == []
@@ -273,7 +275,8 @@ def test_print_overview_status_and_documentation_turns_match_in_both(client):
     assert "Documentation state" in docs_en and "Print book" in docs_en
     assert "Wiring book" in docs_en and "Druckbuch" not in docs_en
     docs_de = ask(client, chat, "Dokumentation der Bücher")
-    assert "Dokumentationsstand" in docs_de and "Druckbuch" in docs_de
+    assert "Dokumentationsstand" in docs_de and "Print book" in docs_de
+    assert "Druckbuch" not in docs_de
 
 
 def test_progress_comes_first_then_one_entry_then_guidance(client, hermes):
@@ -701,3 +704,80 @@ def test_a_clear_german_question_after_an_english_turn_is_answered_in_german(
     # A truly mixed question inherits the last clear turn (German here).
     assert "Stand:" in ask(client, chat, "Wie do I print den Kopf?")
     assert state(client)["last"] is None
+
+
+# --- review-001 finding 4: stable designation, exact excerpt ----------------
+
+
+def _visible(block: str) -> str:
+    """What a Markdown reader shows for the block: undo the escapes and breaks."""
+    text = re.sub(r"\\([\\`*_\[\]<>~|&+\-#.)])", r"\1", block)
+    return text.replace("  \n", "\n")
+
+
+PAGE_TEXT = (
+    "S · signal · yellow wire\n"
+    "+ · servo voltage · red wire\n"
+    "- minus\n"
+    "# not a heading\n"
+    "1. not a list\n"
+    "\n"
+    "Switch pib on and oﬀ, check ﬁrst, ﬂat ﬃ ﬄ\n"
+    "*bold* _it_ `code` [x](y) <b> a&amp;b | c ~d~\n"
+    "Line with U+2028 inside still the same line\n"
+)
+
+
+def test_excerpt_shows_exact_page_text_multiline_ligatures_and_markdown():
+    from service.build_chat_service import _plain_excerpt
+
+    shown = _plain_excerpt(PAGE_TEXT)
+    # Two paragraphs, as the page has; lines inside stay lines (hard breaks).
+    first, second = shown.split("\n\n")
+    assert first.count("  \n") == 4 and second.count("  \n") == 2
+    # Safe escaping kept: no unescaped Markdown-sensitive start or character.
+    assert "\\+ · servo" in first and "\\- minus" in first
+    assert "\\# not a heading" in first and "1\\. not a list" in first
+    assert "\\*bold\\*" in second and "a\\&amp;b" in second
+    # Exact text: every character of the page, ligatures and U+2028 untouched.
+    assert "oﬀ" in second and "ﬁrst" in second and "ﬂat ﬃ ﬄ" in second
+    assert "inside still" in second
+    assert _visible(shown) == PAGE_TEXT.strip("\n")
+
+
+def test_excerpt_line_endings_and_blank_runs_do_not_change_the_text():
+    from service.build_chat_service import _plain_excerpt
+
+    unix = "a\nb\n\n\nc"
+    assert _plain_excerpt("a\r\nb\r\n\r\n   \r\nc") == _plain_excerpt(unix)
+    assert _plain_excerpt("a\rb\r\rc") == _plain_excerpt(unix)
+    assert _plain_excerpt(unix) == "a  \nb\n\nc"
+    assert _plain_excerpt("") == "" and _plain_excerpt("\n \n") == ""
+
+
+def test_card_quotes_the_same_excerpt_and_book_designation_in_both_languages():
+    from service.build_chat_service import _card_text, _plain_excerpt
+
+    card = {
+        "book": "wiring-book",
+        "section": "Servo",
+        "page": 7,
+        "imageId": None,
+        "excerpt": PAGE_TEXT,
+    }
+    de = _card_text("de", card, COMMIT)
+    en = _card_text("en", card, COMMIT)
+    quoted = _plain_excerpt(PAGE_TEXT)
+    # The quoted block is identical; only the labels around it are localized.
+    assert de.startswith(quoted) and en.startswith(quoted)
+    assert "Wiring book" in de and "Wiring book" in en
+    assert "Verkabelungsbuch" not in de
+    assert "Quelle:" in de and "Source:" in en
+
+
+def test_book_designation_is_stable_for_known_and_unknown_books():
+    from service.build_chat_service import _book
+
+    assert _book("print-book") == "Print book"
+    assert _book("wiring-book") == "Wiring book"
+    assert _book("other-book") == "other-book"

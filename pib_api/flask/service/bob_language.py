@@ -66,8 +66,6 @@ _TEMPLATES: dict = {
         "I do not read pin numbers from the picture; the book passage is "
         "authoritative:",
     ),
-    "book_print": ("Druckbuch", "Print book"),
-    "book_wiring": ("Verkabelungsbuch", "Wiring book"),
     "source": (
         "Quelle: {book}, Abschnitt {section}, Seite {page} (Stand {commit})",
         "Source: {book}, section {section}, page {page} (state {commit})",
