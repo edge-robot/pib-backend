@@ -184,10 +184,9 @@ def test_first_reference_question_asks_for_progress_or_lists_parts_in_order(
 ):
     chat = bob_chat(client)  # starts the project: nothing confirmed yet
     reply = say(client, chat, "What do I print next for the head?")
-    assert (
-        reply.startswith("Stand: 0 von 5") and "nächster Schritt ist Schritt 1" in reply
-    )
-    assert "A01 Face 1×" in reply and "Seite 8" in reply and COMMIT[:8] in reply
+    assert reply.startswith("Progress: 0 of 5") and "the next step is step 1" in reply
+    # D17: an English question is answered in English; the excerpt is the book's.
+    assert "A01 Face 1×" in reply and "page 8" in reply and COMMIT[:8] in reply
     assert hermes.questions == []  # answered from progress and catalogue, no model
 
 
@@ -270,6 +269,15 @@ def test_unknown_question_and_typos_end_with_the_next_action(client, shaped, her
     assert "bestätigt" in say(client, chat, "Schritt 1 erledigt")
 
 
+GERMAN_REQUESTS = {
+    "Bewege den Kopf",
+    "Starte einen Motortest",
+    "Teste die Motoren",
+    "Kannst du den Motor testen?",
+    "Führe das Programm aus",
+}
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -289,7 +297,10 @@ def test_hardware_requests_are_refused_with_the_manual_way(
     chat = bob_chat(client)
     with caplog.at_level(logging.WARNING, logger="pib.build_assistant"):
         reply = say(client, chat, text)
-    assert "Cerebra" in reply and "keine Hardware" in reply
+    # D17: the refusal follows the builder's language.
+    german = "keine Hardware" in reply
+    assert "Cerebra" in reply and (german or "any hardware" in reply)
+    assert german == (text in GERMAN_REQUESTS)
     assert hermes.questions == [] and "hardware_not_allowed" in caplog.text
     assert text not in caplog.text
 
