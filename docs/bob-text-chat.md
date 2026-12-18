@@ -28,6 +28,19 @@ ros2 launch voice_assistant bob_text_chat.launch.py
 This starts only `chat` and `text_chat_service`: no `assistant`, recorder,
 player or token service, no audio device. Eva's `launch.py` is unchanged.
 
+The launch sets `PIB_CHAT_TEXT_ONLY=1` for the `chat` node only. With it the
+node creates no `get_camera_image` client and binds no attention (no
+`apply_joint_trajectory` client, no `/doa_angle`, `face_center`,
+`/speech_detected` or detection subscriptions). Unset, `chat` is unchanged for
+Eva. The action server and D14 code path are the same in both modes.
+
+The service adapter runs its action client on a second node
+(`text_chat_service_client`) spun by its own thread, so goal acknowledgements
+never wait for a service worker. A chat stays busy until the turn's result, or
+a cancel answer saying the goal is gone or finished; a cancel request alone
+does not free it. If the result cannot be observed, the send answers
+`chat_result_unobservable` and the goal is cancelled.
+
 ## Tests
 
 ```bash

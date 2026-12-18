@@ -23,6 +23,8 @@ def generate_launch_description() -> LaunchDescription:
         for name in ("PIB_HERMES_TIMEOUT", "PIB_HERMES_BIN", "PIB_HERMES_PROFILES_DIR")
         if name in os.environ
     }
+    # Text-only mode: the chat node skips camera and head-motor bindings.
+    chat_env["PIB_CHAT_TEXT_ONLY"] = "1"
     return LaunchDescription(
         [
             Node(package="voice_assistant", executable="chat", additional_env=chat_env),
