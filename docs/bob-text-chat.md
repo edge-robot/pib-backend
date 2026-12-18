@@ -22,7 +22,18 @@ Run inside the private Bob ROS network, never on the installed robot graph:
 export ROS_DOMAIN_ID=<run-private id> ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export PIB_OLLAMA_BASE_URL=http://host.docker.internal:11434   # Bob's pinned local model
 ros2 launch voice_assistant bob_text_chat.launch.py
-# or, one process each: ros2 run voice_assistant chat ; ros2 run voice_assistant text_chat_service
+```
+
+Use the launch file. It is the only supported start: it sets
+`PIB_CHAT_TEXT_ONLY=1` on the `chat` node. A bare `ros2 run voice_assistant chat`
+does NOT set it and brings back the camera client and the head/attention
+bindings, so it must not be used for Bob. If you need two processes by hand,
+start each in its own shell or as a background job, with the flag on the chat
+node only:
+
+```bash
+PIB_CHAT_TEXT_ONLY=1 ros2 run voice_assistant chat &      # process 1
+ros2 run voice_assistant text_chat_service &              # process 2
 ```
 
 This starts only `chat` and `text_chat_service`: no `assistant`, recorder,
@@ -50,15 +61,28 @@ The unit file is a loopback to the real `ChatNode._execute_chat_turn` (rclpy is
 stubbed as in the other node tests).
 
 Real graph proof (`tests/graph`, skipped without rclpy and `datatypes`). It runs
-offline in the approved test image `bob-test-ros` (built datatypes, rclpy,
-Fast DDS), with the sources mounted over the image's `voice_assistant`:
+offline in the approved test image `bob-test-ros`. The image carries its own
+installed `voice_assistant`, `pib_hermes_config` and `pib_api_client` and puts
+them first on `PYTHONPATH`, so `run_in_image.sh` links THIS checkout in front
+and `test_real_chat_graph.py` asserts the loaded file paths:
 
 ```bash
-docker run --rm --network none -v "$PWD":/src:ro \
-  -e PYTHONPATH=/src/ros_packages/voice_assistant:$PYTHONPATH \
-  bob-test-ros:<tag> bash -c 'cd /tmp && python3 -m pytest -p no:cacheprovider -c /dev/null --rootdir=/tmp /src/tests/graph -v'
+docker run --rm --network none -v "$PWD":/src:ro --entrypoint bash \
+  bob-test-ros:<tag> /src/tests/graph/run_in_image.sh
 ```
-It starts a scripted `chat` action server as its own process, the service node
-(wired like `main`) and a caller on a separate rclpy context, and drives real
-services, goals, acks, results and cancels over DDS. The scripted server is not
-the real chat node; D14 behaviour is proven by the unit file.
+
+Two suites:
+
+* `test_text_chat_graph.py`: a scripted `chat` server (own process) for fault
+  timing: late ack, refused cancel, one-worker starvation. Not the real node.
+* `test_real_chat_graph.py`: the production turn. The real `voice_assistant.chat`
+  node (`PIB_CHAT_TEXT_ONLY=1`), the real `text_chat_service` entry point, a
+  local API stand-in on 127.0.0.1:5000 (`fake_local_api.py`, synthetic state;
+  it also plays the model behind `/build-assistant/turn`) and a caller on its
+  own rclpy context. It checks the assistant final on `chat_messages` against
+  the returned chat and turn id, the owner lookup before both writes and the
+  dispatch, zero writes and dispatch for missing owner, conflict and lookup
+  failure, and the graph inventory (one provider per service, no audio or
+  hardware endpoint, no extra publisher or client).
+
+The unit file is the loopback to `ChatNode._execute_chat_turn` with rclpy stubbed.
