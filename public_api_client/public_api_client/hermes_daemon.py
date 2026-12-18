@@ -61,6 +61,7 @@ from pib_hermes_config.build_assistant import (  # noqa: F401 - BobRefused is re
     is_local_url,
     log_refusal,
 )
+from pib_hermes_config import HERMES_PROVIDER_LOCAL
 from public_api_client import turn_failure
 
 DEFAULT_HOST = "127.0.0.1"
@@ -760,6 +761,10 @@ def _lock_bob_profile(profile_dir: str) -> None:
         yaml.safe_dump(config, handle, sort_keys=False)
 
 
+#: Not a secret: the local Ollama route needs no key, the client only needs a value.
+BOB_LOCAL_PLACEHOLDER_KEY = "no-key-required"
+
+
 def _refuse_dispatch(*_args, **_kwargs):
     log_refusal("tool_dispatch", "toolfree_personality")
     raise BobRefused()
@@ -773,20 +778,32 @@ def _toolless_bob_agent():
     unless the route is the local model and the agent reports an empty list.
     """
     from pib_hermes_config import profile_dir_for
-    from pib_hermes_config.local_model import API_NAME
+    from pib_hermes_config.local_model import API_NAME, openai_base_url
     from public_api_client.hermes_agent_client import profile_hermes_settings
 
     model, provider, base_url, _env = profile_hermes_settings(profile_dir_for(BOB_ID))
-    if model != API_NAME or not is_local_url(base_url):
+    # D23: only the locked local settings may reach the placeholder key below.
+    # "Local" is not enough (127.0.0.1 and host.docker.internal are both local,
+    # and the bare origin passes is_local_url too): the profile must name the
+    # configured OpenAI root exactly, /v1 included. A mismatch is refused, never
+    # rewritten, and this runs before the agent is constructed.
+    if (
+        model != API_NAME
+        or provider != HERMES_PROVIDER_LOCAL
+        or not is_local_url(base_url)
+        or base_url != openai_base_url()
+    ):
         log_refusal("bob_agent", "route_not_local")
         raise BobRefused()
     ensure_hermes_source_on_path()
     agent_cls = importlib.import_module("run_agent").AIAgent
     agent = agent_cls(
         model=model,
-        provider=provider,
+        provider=HERMES_PROVIDER_LOCAL,
         base_url=base_url,
-        api_key=None,
+        # Hermes 0.19.0 asks for LOCAL_API_KEY when it gets no key, although
+        # Ollama ignores it. A fixed placeholder, never a credential lookup.
+        api_key=BOB_LOCAL_PLACEHOLDER_KEY,
         session_db=None,
         session_id=None,
         # Empty lists, not None: None means "every toolset" to Hermes.

@@ -190,8 +190,8 @@ def local_model(app, monkeypatch):
             yaml.safe_dump(
                 {
                     "model": "qwen-fast",
-                    "provider": "custom",
-                    "providers": {"custom": {"base_url": kwargs["endpoint_base"]}},
+                    "provider": "local",
+                    "providers": {"local": {"base_url": kwargs["endpoint_base"]}},
                     "platform_toolsets": {"cli": []},
                     "mcp_servers": {"pib": {"enabled": False}},
                 }

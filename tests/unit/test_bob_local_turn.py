@@ -1192,15 +1192,17 @@ def bob_profile_for_probe(monkeypatch, tmp_path):
         yaml.safe_dump(
             {
                 "model": "qwen-fast",
-                "provider": "custom",
+                "provider": "local",
                 "providers": {
-                    "custom": {"base_url": "http://host.docker.internal:11434/v1"}
+                    "local": {"base_url": "http://host.docker.internal:11434/v1"}
                 },
                 "platform_toolsets": {"cli": []},
                 "mcp_servers": {"pib": {"enabled": False}},
             }
         )
     )
+    # D23: the profile must name the configured model root exactly.
+    monkeypatch.setenv("PIB_OLLAMA_BASE_URL", "http://host.docker.internal:11434")
     FakeAgent.leak, FakeAgent.answer, FakeAgent.built = [], "OK", []
     FakeAgent.executed, FakeAgent.asks_for_tool, FakeAgent.raw = [], None, None
     FakeAgent.loop_entry = "_execute_tool_calls"
