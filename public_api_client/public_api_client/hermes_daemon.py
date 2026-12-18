@@ -778,15 +778,20 @@ def _toolless_bob_agent():
     unless the route is the local model and the agent reports an empty list.
     """
     from pib_hermes_config import profile_dir_for
-    from pib_hermes_config.local_model import API_NAME
+    from pib_hermes_config.local_model import API_NAME, openai_base_url
     from public_api_client.hermes_agent_client import profile_hermes_settings
 
     model, provider, base_url, _env = profile_hermes_settings(profile_dir_for(BOB_ID))
     # D23: only the locked local settings may reach the placeholder key below.
+    # "Local" is not enough (127.0.0.1 and host.docker.internal are both local,
+    # and the bare origin passes is_local_url too): the profile must name the
+    # configured OpenAI root exactly, /v1 included. A mismatch is refused, never
+    # rewritten, and this runs before the agent is constructed.
     if (
         model != API_NAME
         or provider != HERMES_PROVIDER_LOCAL
         or not is_local_url(base_url)
+        or base_url != openai_base_url()
     ):
         log_refusal("bob_agent", "route_not_local")
         raise BobRefused()

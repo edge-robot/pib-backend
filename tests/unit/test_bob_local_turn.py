@@ -1201,6 +1201,8 @@ def bob_profile_for_probe(monkeypatch, tmp_path):
             }
         )
     )
+    # D23: the profile must name the configured model root exactly.
+    monkeypatch.setenv("PIB_OLLAMA_BASE_URL", "http://host.docker.internal:11434")
     FakeAgent.leak, FakeAgent.answer, FakeAgent.built = [], "OK", []
     FakeAgent.executed, FakeAgent.asks_for_tool, FakeAgent.raw = [], None, None
     FakeAgent.loop_entry = "_execute_tool_calls"

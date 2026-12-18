@@ -30,6 +30,8 @@ HOME = tempfile.mkdtemp(prefix="bob-synthetic-")
 os.environ["HERMES_HOME"] = HOME  # synthetic state, no inherited profile
 os.environ["PIB_HERMES_PROFILES_DIR"] = os.path.join(HOME, "profiles")
 os.environ.pop("LOCAL_API_KEY", None)
+# D23: the profile URL must equal the configured root, so name the demo origin.
+os.environ["PIB_OLLAMA_BASE_URL"] = "http://host.docker.internal:11434"
 
 sys.path.insert(0, os.path.dirname(__file__))
 from ollama_double import OllamaDouble  # noqa: E402

@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import socket
 import sys
 import threading
 import types
@@ -90,6 +91,8 @@ def bob_profile(monkeypatch):
             }
         )
     )
+    # D23: the profile must name the configured model root exactly.
+    monkeypatch.setenv("PIB_OLLAMA_BASE_URL", "http://host.docker.internal:11434")
     FakeAgent.leak, FakeAgent.answer, FakeAgent.built = [], "s1", []
     FakeAgent.executed, FakeAgent.asks_for_tool = [], None
     FakeAgent.raw = None
@@ -259,6 +262,69 @@ def test_the_daemons_policy_endpoint_answers_503_for_an_error_object(bob_profile
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    "profile_url",
+    [
+        "http://host.docker.internal:11434",  # bare origin: local, but not the /v1 root
+        "http://127.0.0.1:11434/v1",  # local, but a different listener
+    ],
+)
+def test_a_profile_url_other_than_the_configured_root_is_refused_before_construction(
+    bob_profile, monkeypatch, profile_url
+):
+    """D23 at the pre-construction boundary, on the real HTTP endpoints.
+
+    Both URLs pass ``is_local_url``. With the demo origin configured, neither
+    equals ``openai_base_url()``: the daemon must answer 503, never build an
+    agent (so the placeholder key and the prompt never leave) and never touch
+    the model port, not even for metadata. The profile is refused, not rewritten.
+    """
+    config = bob_profile / "config.yaml"
+    config.write_text(
+        config.read_text().replace("http://host.docker.internal:11434/v1", profile_url)
+    )
+    assert is_local_url(profile_url)
+    touched = []
+    real_connect = socket.socket.connect
+
+    def spy(self, address, *args, **kwargs):
+        if isinstance(address, tuple) and address[1] == 11434:
+            touched.append(address)
+        return real_connect(self, address, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", spy)
+    server = serve(Hardware())
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with pytest.raises(HTTPError) as policy:
+            urlopen(f"{base}/bob/policy", timeout=5)
+        classify = Request(
+            f"{base}/bob/classify",
+            data=json.dumps({"question": "SECRET", "choices": CHOICES}).encode(),
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as classified:
+            urlopen(classify, timeout=5)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert policy.value.code == 503 and classified.value.code == 503
+    assert json.loads(policy.value.read()) == {"ok": False}
+    assert json.loads(classified.value.read()) == {"ok": False}
+    assert FakeAgent.built == [] and FakeAgent.executed == []
+    assert touched == []
+    assert profile_url in config.read_text()  # refused, not rewritten
+    with pytest.raises(hermes_daemon.BobRefused):
+        hermes_daemon._toolless_bob_agent()
+    assert FakeAgent.built == []
+
+
+def test_the_exact_configured_root_still_builds(bob_profile):
+    assert hermes_daemon._toolless_bob_agent().kwargs["base_url"] == (
+        "http://host.docker.internal:11434/v1"
+    )
 
 
 def test_the_general_reply_converter_for_eva_is_unchanged():
