@@ -1192,9 +1192,9 @@ def bob_profile_for_probe(monkeypatch, tmp_path):
         yaml.safe_dump(
             {
                 "model": "qwen-fast",
-                "provider": "custom",
+                "provider": "local",
                 "providers": {
-                    "custom": {"base_url": "http://host.docker.internal:11434/v1"}
+                    "local": {"base_url": "http://host.docker.internal:11434/v1"}
                 },
                 "platform_toolsets": {"cli": []},
                 "mcp_servers": {"pib": {"enabled": False}},

@@ -83,9 +83,9 @@ def bob_profile(monkeypatch):
         yaml.safe_dump(
             {
                 "model": "qwen-fast",
-                "provider": "custom",
+                "provider": "local",
                 "providers": {
-                    "custom": {"base_url": "http://host.docker.internal:11434/v1"}
+                    "local": {"base_url": "http://host.docker.internal:11434/v1"}
                 },
             }
         )
