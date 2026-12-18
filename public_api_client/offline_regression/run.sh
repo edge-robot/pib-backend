@@ -16,4 +16,4 @@ docker run --rm --network none --add-host host.docker.internal:127.0.0.1 \
   -e EXPECT="$EXPECT" -e REV_ROOT=/opt/rev \
   -e PYTHONPATH=/opt/rev/public_api_client:/opt/rev/pib_hermes_config -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$EXPORT:/opt/rev:ro" --entrypoint python3 "$IMAGE" \
-  -I -c "import sys,os;sys.path[:0]=os.environ['PYTHONPATH'].split(':');import pytest;sys.exit(pytest.main(['-q','-s','-p','no:cacheprovider','--rootdir=/tmp','-c','/dev/null','/opt/rev/harness/test_bob_hermes_0_19.py']))"
+  -I -c "import sys,os;sys.path[:0]=os.environ['PYTHONPATH'].split(':');import pytest;sys.exit(pytest.main(['-q','-s','-p','no:logging','--tb=short','-p','no:cacheprovider','--rootdir=/tmp','-c','/dev/null','/opt/rev/harness/test_bob_hermes_0_19.py']))"

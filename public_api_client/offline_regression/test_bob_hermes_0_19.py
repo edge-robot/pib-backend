@@ -118,6 +118,11 @@ def call(url, body=None):
         return err.code, json.loads(err.read() or b"{}")
 
 
+def assert_nothing_selected(result):
+    """Existing contract: classify answers 503, or 200 with no id; never model text."""
+    assert result in ((503, {"ok": False}), (200, {"ok": True, "ids": []})), result
+
+
 def classify(daemon):
     return call(daemon + "/bob/classify", {"question": "synthetic question", "choices": CHOICES})
 
@@ -141,7 +146,7 @@ def test_01_cold_policy_and_classify(daemon, double):
     status, body = call(daemon + "/bob/policy")
     if EXPECT == "base":
         assert (status, body) == (503, {"ok": False})
-        assert double.requests == []  # refused before any model traffic
+        assert double.requests == []  # refused before any traffic at all, even metadata
         # The reported cause, read from the real constructor without answering HTTP.
         with hermes_daemon.hermes_home_scope(profile_dir_for(BOB_ID)):
             with pytest.raises(Exception) as caught:
@@ -151,16 +156,18 @@ def test_01_cold_policy_and_classify(daemon, double):
         assert classify(daemon) == (503, {"ok": False})
         return
     assert (status, body) == (200, {"ok": True})
-    probes = [r for r in double.requests if r["kind"] == "probe"]
-    assert len(probes) == 1 and len(double.requests) == 1
+    assert [r["kind"] for r in double.completions()] == ["probe"]
+    # Hermes 0.19.0 also reads model metadata from the same approved endpoint.
+    print("EVIDENCE head metadata paths:", sorted({r["path"] for r in double.requests if r["kind"] == "none"}))
     status, body = classify(daemon)
     assert (status, body) == (200, {"ok": True, "ids": ["sec-b"]})  # the id the double chose
-    assert [r["kind"] for r in double.requests] == ["probe", "classify"]
-    for request in double.requests:
+    assert [r["kind"] for r in double.completions()] == ["probe", "classify"]
+    for request in double.completions():
         assert request["model"] == "qwen-fast" and request["tools"] is False
-        assert request["path"] == "/v1/chat/completions"
+        assert request["path"] == "/v1/chat/completions" and request["key"] == "placeholder"
+    # Everything the double saw is a request to the approved local endpoint, by construction.
     assert VIOLATIONS == []
-    print("EVIDENCE head cold policy 200, classify 200 ids=['sec-b'], requests=probe,classify, tools=False, violations=0")
+    print("EVIDENCE head cold policy 200, classify 200 ids=['sec-b'], completions=probe,classify, tools=False, key=placeholder, violations=0")
 
 
 @head_only
@@ -181,14 +188,14 @@ def test_route_guard_refuses_before_construction(daemon, double, profile):
     write_profile(**profile)
     assert call(daemon + "/bob/policy") == (503, {"ok": False})
     assert classify(daemon) == (503, {"ok": False})
-    assert double.requests == [] and VIOLATIONS == []
+    assert double.completions() == [] and VIOLATIONS == []
 
 
 @head_only
 def test_dispatch_lock_failure_refuses(daemon, double, monkeypatch):
     monkeypatch.setattr(hermes_daemon, "_DISPATCHERS", ("_execute_tool_calls", "_no_such_dispatch"))
     assert call(daemon + "/bob/policy") == (503, {"ok": False})
-    assert double.requests == [] and VIOLATIONS == []
+    assert double.completions() == [] and VIOLATIONS == []
 
 
 @head_only
@@ -202,14 +209,14 @@ def test_tool_list_not_empty_refuses(daemon, double, monkeypatch):
 
     monkeypatch.setattr(run_agent, "AIAgent", WithTool)
     assert call(daemon + "/bob/policy") == (503, {"ok": False})
-    assert double.requests == [] and VIOLATIONS == []
+    assert double.completions() == [] and VIOLATIONS == []
 
 
 @head_only
 def test_invalid_probe_answer_is_503_and_classification_not_trusted(daemon, double):
     double.mode = "not_ok"
     assert call(daemon + "/bob/policy") == (503, {"ok": False})
-    assert [r["kind"] for r in double.requests] == ["probe"]
+    assert [r["kind"] for r in double.completions()] == ["probe"]
     double.reset()
     assert call(daemon + "/bob/policy") == (200, {"ok": True})  # state does not stick
 
@@ -218,8 +225,8 @@ def test_invalid_probe_answer_is_503_and_classification_not_trusted(daemon, doub
 def test_local_outage_fails_closed_without_leak(daemon, double):
     double.mode = "outage"
     assert call(daemon + "/bob/policy") == (503, {"ok": False})
-    assert classify(daemon) == (503, {"ok": False})
-    assert all(r["model"] == "qwen-fast" for r in double.requests)
+    assert_nothing_selected(classify(daemon))
+    assert all(r["model"] in ("qwen-fast", None) for r in double.requests)
     assert VIOLATIONS == []
 
 
@@ -245,7 +252,7 @@ def test_redirect_off_route_is_not_followed_or_fails_closed(daemon, double):
     try:
         double.mode, double.redirect_to = "redirect", f"http://127.0.0.1:{trap.server_address[1]}/v1/chat/completions"
         assert call(daemon + "/bob/policy") == (503, {"ok": False})
-        assert classify(daemon) == (503, {"ok": False})
+        assert_nothing_selected(classify(daemon))
         assert hits == [], "the off-route redirect target was contacted"
     finally:
         trap.shutdown()

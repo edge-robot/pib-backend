@@ -104,6 +104,10 @@ class OllamaDouble:
         self.server.shutdown()
         self.server.server_close()
 
+    def completions(self) -> list[dict]:
+        """Requests that would reach a model (metadata lookups are not model traffic)."""
+        return [r for r in self.requests if r["path"].endswith("/chat/completions")]
+
     def reset(self) -> None:
         with self._lock:
             self.requests.clear()
@@ -130,7 +134,10 @@ class OllamaDouble:
             "path": path,
             "model": (body or {}).get("model"),
             "tools": bool((body or {}).get("tools")),
-            "has_key_header": "Authorization" in headers,
+            # Only the class of the key is kept: the fixed placeholder or something else.
+            "key": {"Bearer no-key-required": "placeholder", None: "none"}.get(
+                headers.get("Authorization"), "other"
+            ),
             "kind": self._kind(body) if body else "none",
         }
         with self._lock:
