@@ -7,6 +7,7 @@ Mounted at ``/build-assistant``; the browser reaches it as
 from flask import Blueprint, Response, jsonify, request
 
 from app.app import db
+from model.chat_message_model import ChatMessage
 from model.chat_model import Chat
 from pib_hermes_config.build_assistant import is_bob, log_refusal
 from service import bob_service, build_chat_service, build_service
@@ -65,6 +66,40 @@ def confirm():
     return jsonify(state)
 
 
+# Rows read per query. The history is paged, never cut off: a clear turn is
+# found however many unclear ones came after it (the walk stops at the first
+# clear turn, so a normal chat reads one page at most).
+HISTORY_PAGE = 20
+
+
+def _builder_history(chat_id: str):
+    """The builder's earlier texts of this one chat, newest first, read lazily.
+
+    Only called with the id of a chat whose owner was just checked as Bob. Reads
+    nothing when the current text is already clear, and never an assistant line
+    or another chat. Pages through the chat's builder rows until the caller
+    stops or the rows are exhausted.
+    """
+    offset = 0
+    while True:
+        try:
+            rows = (
+                ChatMessage.query.filter_by(chat_id=chat_id, is_user=True)
+                .order_by(ChatMessage.timestamp.desc(), ChatMessage.id.desc())
+                .offset(offset)
+                .limit(HISTORY_PAGE)
+                .all()
+            )
+        except Exception:  # noqa: BLE001 - history is optional; German is the default
+            db.session.rollback()
+            return
+        for row in rows:
+            yield row.content
+        if len(rows) < HISTORY_PAGE:
+            return
+        offset += HISTORY_PAGE
+
+
 @bp.route("/turn", methods=["POST"])
 def turn():
     """Used by the chat node: one user message of one of Bob's chats."""
@@ -87,7 +122,8 @@ def turn():
     if claimed is not None and not (isinstance(claimed, str) and is_bob(claimed)):
         log_refusal("chat_turn", "owner_mismatch")
         return _fail("notBobsChat", 403)
-    return jsonify({"reply": build_chat_service.reply_to(body["text"])})
+    history = _builder_history(chat.chat_id)
+    return jsonify({"reply": build_chat_service.reply_to(body["text"], history)})
 
 
 @bp.route("/images/<string:image_id>", methods=["GET"])

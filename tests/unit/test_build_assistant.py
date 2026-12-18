@@ -602,7 +602,7 @@ def test_chat_answers_come_from_the_catalogue_only(client, hermes, books):
     assert "/api/build-assistant/images/img-a" in reply
     hermes.answer = "s3"
     reply = say(client, chat, "Wie verkabele ich den Nacken?")
-    assert "Verkabelungsbuch" in reply and "kein separates Bild" in reply
+    assert "Wiring book" in reply and "kein separates Bild" in reply
     hermes.answer = "<move_motor>"
     assert "weiß ich nicht" in say(client, chat, "Und der Arm?")
     assert "EDU" in say(client, chat, "Wie verkabele ich das bei pro?")
@@ -658,7 +658,8 @@ def test_book_text_is_shown_as_written_not_as_markdown():
         "Rotate X -90° 1× *a* _b_ `c` [d] <e>\n"
         "how to switch pib on and oﬀ, check ﬁrst\n\n"
     )
-    assert shown.split("\n\n") == [
+    # One block, one hard break per source line; the ligatures stay as printed.
+    assert shown.split("  \n") == [
         "S · signal · yellow wire",
         "\\+ · servo voltage · red wire",
         "− · ground",
@@ -667,5 +668,5 @@ def test_book_text_is_shown_as_written_not_as_markdown():
         "1\\. one",
         "2\\) two",
         "Rotate X -90° 1× \\*a\\* \\_b\\_ \\`c\\` \\[d\\] \\<e\\>",
-        "how to switch pib on and off, check first",
+        "how to switch pib on and oﬀ, check ﬁrst",
     ]

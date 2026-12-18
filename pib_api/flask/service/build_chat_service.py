@@ -16,6 +16,11 @@ Answers come in three kinds:
 One turn quotes one book state: the snapshot is taken once and the model
 choices, the quoted card, the commit and the progress are all read from it.
 
+Language (ADR D17): every sentence Bob authors follows the builder's language,
+German or English (``bob_language``). Book excerpts stay in the books' English.
+Which intent applies is decided by the same regexes as before, never by the
+language, so choosing a language can not write anything.
+
 Pattern: deterministic intent router. Writes need a whole-message match.
 """
 
@@ -25,21 +30,26 @@ import re
 
 from pib_hermes_config.build_assistant import log_refusal
 from service import bob_service, build_service
+from service.bob_language import (
+    CONFIRM as _CONFIRM,
+    START as _START,
+    Language,
+    RenderError,
+    asks_for_a_language,
+    render,
+    reply_language,
+)
 from service.book_catalog import catalog
 
-BOOKS = {"print-book": "Druckbuch", "wiring-book": "Verkabelungsbuch"}
+# Book id -> its one designation. The books are English, so the name is not
+# translated: a citation must name the same book in both languages. Unknown ids
+# are shown as they are. Only the labels around it ("Quelle"/"Source") change.
+BOOK_DESIGNATIONS = {"print-book": "Print book", "wiring-book": "Wiring book"}
 
-_END = r"\s*[.!]*"
-# The number names the step the builder means, so an old "done" cannot confirm a
-# step that was offered later.
-_CONFIRM = re.compile(
-    r"(?:ja,?\s+)?(?:ich habe\s+)?(?:schritt|step)\s+(\d+)\s+(?:ist\s+|is\s+)?"
-    r"(?:erledigt|fertig|abgeschlossen|bestätigt|done|complete)" + _END
-)
+# Only these break lines (not U+2028, U+000B, U+000C ... which splitlines would add).
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
 _MAYBE_CONFIRM = re.compile(r"\b(erledigt|fertig|abgeschlossen|done|bestätig\w*)\b")
-_START = re.compile(
-    r"(?:bau|aufbau|build)\s+(?:starten|beginnen)" + _END + r"|start build" + _END
-)
 _STATUS = re.compile(
     r"\b(wo stehen wir|wo bin ich|nächste[rn]? schritt|wie geht es weiter|"
     r"where are we|next step|what'?s next)\b"
@@ -94,21 +104,7 @@ _REAL_WORDS = frozenset(
     {"schritte", "schritten", "schrittes", "start", "starte", "fertige", "fertigen"}
 )
 
-MOTION_REPLY = (
-    "Ich bewege keine Hardware und starte keine Motortests. Bitte bediene den "
-    "Roboter selbst in Cerebra über die Gelenksteuerung."
-)
-#: From docs/pib/head-reference.md (dev/task-4, sources in research-001).
-HEAD_REFERENCE = (
-    "Laut Referenz (docs/pib/head-reference.md, dev/task-4) enthält der Kopf "
-    "keinen Motor; die Motoren für Drehen und Neigen gehören zum Nacken."
-)
-NO_PIN_REPLY = (
-    "Pin-Nummern nenne ich nicht aus dem Bild; maßgeblich ist die Buchstelle:"
-)
-
-_LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl"})
-_INLINE_MARKDOWN = re.compile(r"([\\`*_\[\]<>~|])")
+_INLINE_MARKDOWN = re.compile(r"([\\`*_\[\]<>~|&])")
 _LINE_START_MARKDOWN = re.compile(r"^(?:([+\-#])|(\d+)([.)]))")
 
 
@@ -125,113 +121,145 @@ def _plain_excerpt(excerpt: str) -> str:
 
     The excerpt is plain page text, but the chat renders Markdown: a line like
     "+ · servo voltage" would turn into a bullet and single line breaks would
-    collapse. So every line becomes its own paragraph with Markdown characters
-    escaped. PDF ligatures (U+FB00..FB04) become letters; wording is untouched.
+    collapse. So Markdown characters are escaped, a single line break becomes a
+    hard break (two spaces), and a blank line stays a paragraph break. Nothing
+    else changes: ligatures (U+FB00..FB04) and every word stay as the page has
+    them, so a quote can be compared with the book character for character.
     """
-    lines = [
-        _escape_line(line)
-        for line in excerpt.translate(_LIGATURES).splitlines()
-        if line.strip()
-    ]
-    return "\n\n".join(lines)
+    blocks, current, blanks = [], [], 0
+    for line in _LINE_BREAK.split(excerpt):
+        if line.strip():
+            if current:
+                current.append(_escape_line(line))
+                continue
+            if blocks:
+                # Markdown folds a run of blank lines into one paragraph break,
+                # so each blank line after the first is its own "&nbsp;"
+                # paragraph (a literal "&" in the page is escaped, so the
+                # marker is unambiguous). Internal blank lines stay visible.
+                blocks.extend(["&nbsp;"] * (blanks - 1))
+            current = [_escape_line(line)]
+            blanks = 0
+        else:
+            if current:
+                blocks.append("  \n".join(current))
+                current = []
+            blanks += 1
+    if current:
+        blocks.append("  \n".join(current))
+    return "\n\n".join(blocks)
 
 
 def _first_line(excerpt: str) -> str:
-    for line in excerpt.translate(_LIGATURES).splitlines():
+    for line in _LINE_BREAK.split(excerpt):
         if line.strip():
             return _escape_line(line)
     return ""
 
 
-def _source(card: dict, commit: str) -> str:
-    return (
-        f"Quelle: {BOOKS.get(card['book'], card['book'])}, Abschnitt "
-        f"{card['section']}, Seite {card['page']} (Stand {commit[:8]})"
+def _book(book_id: str) -> str:
+    """One designation per book, the same in German and English (citation identity)."""
+    return BOOK_DESIGNATIONS.get(book_id, book_id)
+
+
+def _source(lang: Language, card: dict, commit: str) -> str:
+    # Book, section, page and commit are source fields: passed on unchanged.
+    return render(
+        lang,
+        "source",
+        book=_book(card["book"]),
+        section=card["section"],
+        page=card["page"],
+        commit=commit[:8],
     )
 
 
-def _card_text(card: dict, commit: str) -> str:
-    lines = [_plain_excerpt(card["excerpt"]), _source(card, commit)]
+def _card_text(lang: Language, card: dict, commit: str) -> str:
+    lines = [
+        _plain_excerpt(card["excerpt"]),
+        render(lang, "card_notice"),
+        _source(lang, card, commit),
+    ]
     if card["imageId"] is None:
         # No raster picture was extracted; the page itself may still have a drawing.
-        lines.append("Zu dieser Stelle liegt kein separates Bild vor.")
+        lines.append(render(lang, "card_no_picture"))
     else:
         # ?v= ties the link to the state it was quoted from (see the controller).
+        # Only the caption is localized; the link is the same in both languages.
+        caption = render(lang, "card_picture_alt", page=card["page"])
         lines.append(
-            f"![Bild zu Seite {card['page']}]"
-            f"(/api/build-assistant/images/{card['imageId']}?v={commit[:8]})"
+            f"![{caption}](/api/build-assistant/images/{card['imageId']}"
+            f"?v={commit[:8]})"
         )
     return "\n\n".join(lines)
 
 
-def _progress_line(state: dict, snapshot) -> str:
+def _unreadable(state: dict) -> bool:
+    return any(error["component"] == "progress" for error in state["errors"])
+
+
+def _progress_line(lang: Language, state: dict, snapshot) -> str:
     """One line with the stored progress; read before any advice."""
-    if any(error["component"] == "progress" for error in state["errors"]):
-        return "Stand: Dein Baustand ist gerade nicht lesbar. Ich habe nichts geändert."
+    if _unreadable(state):
+        return render(lang, "progress_unreadable")
     if not state["started"]:
-        return "Stand: Der Bau ist noch nicht begonnen."
+        return render(lang, "progress_not_started")
     total = len(snapshot.steps) if snapshot else 0
     last, following = state["last"], state["next"]
     if following is None:
-        return f"Stand: Alle {total} Schritte am Kopf (EDU) sind bestätigt."
+        return render(lang, "progress_all_done", total=total)
     done = last["number"] if last else 0
-    return (
-        f"Stand: {done} von {total} Schritten bestätigt; "
-        f"nächster Schritt ist Schritt {following['number']}."
+    return render(
+        lang, "progress_count", done=done, total=total, next=following["number"]
     )
 
 
-def _next_action(state: dict) -> str:
+def _next_action(lang: Language, state: dict) -> str:
     """The one thing the builder can do now."""
-    if any(error["component"] == "progress" for error in state["errors"]):
-        return "Nächster Handlungsschritt: Versuche es gleich noch einmal."
+    if _unreadable(state):
+        return render(lang, "action_retry")
     if not state["started"]:
-        return "Nächster Handlungsschritt: Schreibe „Bau starten“."
+        return render(lang, "action_start")
     following = state["next"]
     if following is None:
-        return "Es ist nichts mehr offen."
-    number = following["number"]
-    return (
-        f"Nächster Handlungsschritt: Wenn Schritt {number} fertig ist, schreibe "
-        f"„Schritt {number} erledigt“."
-    )
+        return render(lang, "action_nothing_open")
+    return render(lang, "action_confirm", number=following["number"])
 
 
-def _status_text(state: dict) -> str:
-    if any(error["component"] == "progress" for error in state["errors"]):
-        return "Dein Baustand ist gerade nicht lesbar. Ich habe nichts geändert."
+def _status_text(lang: Language, state: dict) -> str:
+    if _unreadable(state):
+        return render(lang, "status_unreadable")
     if not state["started"]:
-        return "Der Bau ist noch nicht begonnen. Schreibe „Bau starten“."
+        return render(lang, "status_not_started")
     following = state["next"]
     if following is None:
         if state["last"] is None:
-            return "Das Buch ist nicht geladen."
-        return "Alle Schritte am Kopf (EDU) sind bestätigt."
-    number = following["number"]
-    return (
-        f"Nächster Schritt {number}:\n\n"
-        f"{_card_text(following, state['sourceCommit'])}\n\n"
-        f"Wenn er fertig ist, schreibe „Schritt {number} erledigt“."
+            return render(lang, "status_book_missing")
+        return render(lang, "status_all_done")
+    return render(
+        lang,
+        "status_next",
+        number=following["number"],
+        card=_card_text(lang, following, state["sourceCommit"]),
     )
 
 
-def _confirm(number: int, held) -> str:
+def _confirm(lang: Language, number: int, held) -> str:
     state = build_service.build_service.read(held=held)
     following = state["next"]
     if following is None or following["number"] != number:
-        return (
-            f"Schritt {number} ist nicht der offene Schritt; nichts geändert.\n\n"
-            + _status_text(state)
+        return render(
+            lang, "confirm_not_open", number=number, status=_status_text(lang, state)
         )
     expected = state["last"]["id"] if state["last"] else None
     try:
         state = build_service.build_service.confirm(expected, following["id"])
     except build_service.StaleState:
         state = build_service.build_service.read()
-        return "Der Stand hat sich geändert.\n\n" + _status_text(state)
+        return render(lang, "confirm_stale", status=_status_text(lang, state))
     except (build_service.WriteFailed, build_service.BookMissing):
-        return "Die Bestätigung konnte nicht gespeichert werden."
-    return f"Schritt {number} ist bestätigt.\n\n" + _status_text(state)
+        return render(lang, "confirm_not_saved")
+    return render(lang, "confirm_done", number=number, status=_status_text(lang, state))
 
 
 def _head_steps(snapshot) -> list:
@@ -245,29 +273,27 @@ def _head_steps(snapshot) -> list:
     ]
 
 
-def _next_print(state: dict, snapshot) -> str:
+def _next_print(lang: Language, state: dict, snapshot) -> str:
     """ "What do I print next?": from the progress, or the parts in book order."""
     if not state["started"]:
         parts = "\n".join(
             f"- {_first_line(e['excerpt'])}" for e in _head_steps(snapshot)
         )
-        return (
-            "Der Bau ist noch nicht begonnen, deshalb kenne ich deinen Stand nicht. "
-            f"Die Druckteile am Kopf in Buchreihenfolge:\n\n{parts}\n\n"
-            "Schreibe „Bau starten“, dann führe ich dich Schritt für Schritt."
-        )
+        return render(lang, "print_not_started", parts=parts)
     following = state["next"]
     if following is None:
-        return _progress_line(state, snapshot)
+        return _progress_line(lang, state, snapshot)
     if following["book"] != "print-book":
-        return (
-            "Es ist kein Druckteil mehr offen; der nächste offene Schritt ist keiner "
-            f"zum Drucken.\n\n{_progress_line(state, snapshot)}\n\n{_status_text(state)}"
+        return render(
+            lang,
+            "print_none_left",
+            progress=_progress_line(lang, state, snapshot),
+            status=_status_text(lang, state),
         )
-    return f"{_progress_line(state, snapshot)}\n\n{_status_text(state)}"
+    return f"{_progress_line(lang, state, snapshot)}\n\n{_status_text(lang, state)}"
 
 
-def _head_overview(state: dict, snapshot) -> str:
+def _head_overview(lang: Language, state: dict, snapshot) -> str:
     """Project and head summary from the catalogue and the dev/task-4 reference."""
     head = _head_steps(snapshot)
     parts = "\n".join(f"- {_first_line(e['excerpt'])}" for e in head)
@@ -276,53 +302,53 @@ def _head_overview(state: dict, snapshot) -> str:
         section = snapshot.entries[step]["section"]
         if section != head[0]["section"] and section not in others:
             others.append(section)
-    return (
-        f"{_progress_line(state, snapshot)}\n\n"
-        f"Projekt: EDU, Kopf (Stand der Bücher {snapshot.source_commit[:8]}).\n\n"
-        f"Gedruckte Kopfteile laut Katalog, Abschnitt {head[0]['section']}, "
-        f"Seite {head[0]['page']} ({len(head)}):\n\n{parts}\n\n"
-        f"{HEAD_REFERENCE}"
-        + (
-            "\n\nIm Katalog stehen außerdem: " + ", ".join(others) + "."
-            if others
-            else ""
-        )
+    text = render(
+        lang,
+        "overview_project",
+        commit=snapshot.source_commit[:8],
+        section=head[0]["section"],
+        page=head[0]["page"],
+        count=len(head),
+        parts=parts,
+        reference=render(lang, "head_reference"),
     )
+    if others:
+        text += render(lang, "overview_others", others=", ".join(others))
+    return f"{_progress_line(lang, state, snapshot)}\n\n{text}"
 
 
-def _documentation(state: dict, snapshot, book_error) -> str:
+def _documentation(lang: Language, state: dict, snapshot, book_error) -> str:
     """Which books and which source state the answers rest on."""
     books = ", ".join(
-        sorted({BOOKS.get(e["book"], e["book"]) for e in snapshot.entries.values()})
+        sorted({_book(e["book"]) for e in snapshot.entries.values()})
     )
-    text = (
-        f"{_progress_line(state, snapshot)}\n\n"
-        f"Dokumentationsstand: Quellcommit {snapshot.source_commit[:8]}, geprüfter "
-        f"Katalog mit {len(snapshot.steps)} Schritten aus {books}. Nur EDU, Kopf "
-        "und Nacken; zu Pro oder Expert habe ich keine Angaben. Montageschritte "
-        "des Kopfes sind in diesen Büchern nicht enthalten, dazu habe ich keine Quelle."
+    text = f"{_progress_line(lang, state, snapshot)}\n\n" + render(
+        lang,
+        "docs",
+        commit=snapshot.source_commit[:8],
+        count=len(snapshot.steps),
+        books=books,
     )
     if book_error == "refreshFailed":
-        text += (
-            "\n\nHinweis: Die letzte Aktualisierung der Bücher wurde abgelehnt; "
-            "ich nutze den vorherigen Stand."
-        )
+        text += render(lang, "docs_refresh_failed")
     return text
 
 
-def _ask_which(candidates: list) -> str:
+def _ask_which(lang: Language, candidates: list) -> str:
     lines = "\n".join(
-        f"- {BOOKS.get(e['book'], e['book'])}, Abschnitt {e['section']}, "
-        f"Seite {e['page']}"
+        render(
+            lang,
+            "ask_which_item",
+            book=_book(e["book"]),
+            section=e["section"],
+            page=e["page"],
+        )
         for e in candidates
     )
-    return (
-        f"Das könnte mehrere Stellen meinen:\n\n{lines}\n\n"
-        "Welche meinst du? Nenne den Abschnitt oder stelle die Frage genauer."
-    )
+    return render(lang, "ask_which", lines=lines)
 
 
-def _answer(question: str, snapshot, held, pins: bool) -> str:
+def _answer(lang: Language, question: str, snapshot, held, pins: bool) -> str:
     """A free question: progress first, then one entry or a question back."""
     state = build_service.build_service.read(held=held)
     choices = [
@@ -333,23 +359,25 @@ def _answer(question: str, snapshot, held, pins: bool) -> str:
         picked = bob_service.model_port.classify(question, choices)
     except Exception as exc:  # noqa: BLE001 - offline, refused or malformed
         logging.warning("bob model unavailable: %s", type(exc).__name__)
-        return "Das lokale Modell ist nicht verfügbar."
+        return render(lang, "model_unavailable")
     candidates = []
     for entry_id in picked or []:
         # Looked up in the snapshot the choices came from, never in a newer one.
         status, entry = snapshot.lookup(entry_id)
         if status == "found" and entry not in candidates:
             candidates.append(entry)
-    stand = _progress_line(state, snapshot)
+    stand = _progress_line(lang, state, snapshot)
     if not candidates:
-        return (
-            "Das weiß ich nicht: dazu finde ich keine Stelle in den EDU-Kopfbüchern."
-            f"\n\n{stand}\n\n{_next_action(state)}"
+        return render(
+            lang,
+            "unknown_answer",
+            progress=stand,
+            action=_next_action(lang, state),
         )
     if len(candidates) > 1:
-        return f"{stand}\n\n{_ask_which(candidates)}"
-    card = _card_text(candidates[0], snapshot.source_commit)
-    prefix = f"{NO_PIN_REPLY}\n\n" if pins else ""
+        return f"{stand}\n\n{_ask_which(lang, candidates)}"
+    card = _card_text(lang, candidates[0], snapshot.source_commit)
+    prefix = f"{render(lang, 'no_pin')}\n\n" if pins else ""
     return f"{stand}\n\n{prefix}{card}"
 
 
@@ -365,54 +393,69 @@ def _misspelt_command(words: str) -> bool:
     )
 
 
-def reply_to(message: str) -> str:
-    """Bob's reply to one user message."""
+def reply_to(message: str, prior_builder_messages=()) -> str:
+    """Bob's reply to one user message, in the builder's language.
+
+    ``prior_builder_messages``: the builder's earlier texts of this verified
+    chat, newest first (possibly lazy). The caller has already checked that the
+    chat is Bob's; nothing here looks up any other chat.
+    """
+    lang = reply_language(message, prior_builder_messages)
+    try:
+        return _reply(lang, message)
+    except RenderError:
+        # The same language, from a template without placeholders (validated at
+        # import); never the other language, never the raw error.
+        logging.warning("bob template failed")
+        return render(lang, "internal_error")
+
+
+def _reply(lang: Language, message: str) -> str:
     _, unavailable = bob_service.bob_status()
     if unavailable:
-        return f"Bob ist nicht verfügbar ({unavailable})."
+        return render(lang, "bob_unavailable", reason=unavailable)
     words = " ".join(message.lower().split())
     if _MOTION.search(words):
         log_refusal("chat_motion", "hardware_not_allowed")
-        return MOTION_REPLY
+        return render(lang, "motion_refused")
+    if asks_for_a_language(message):
+        # Explained in the resolved language; nothing is read or written.
+        return render(lang, "language_help")
     # One book state for the whole turn.
     held = catalog.current()
     snapshot, book_error = held
     confirmation = _CONFIRM.fullmatch(words)
     if confirmation:
-        return _confirm(int(confirmation.group(1)), held)
+        return _confirm(lang, int(confirmation.group(1)), held)
     if _START.fullmatch(words):
         try:
-            return _status_text(build_service.build_service.start())
+            return _status_text(lang, build_service.build_service.start())
         except build_service.WriteFailed:
-            return "Der Bau konnte nicht gestartet werden."
+            return render(lang, "start_failed")
     if _OTHER_VARIANT.search(words):
-        return (
-            "Ich kenne nur den Kopf in der EDU-Variante. Seine Angaben gelten nicht "
-            "für Pro oder Expert."
-        )
+        return render(lang, "other_variant")
     if _STATUS.search(words):
-        return _status_text(build_service.build_service.read(held=held))
+        return _status_text(lang, build_service.build_service.read(held=held))
     if snapshot is None:
         if _MAYBE_CONFIRM.search(words):
-            return "Ich habe nichts bestätigt. Das Buch ist nicht geladen."
-        return "Das Buch ist nicht geladen, deshalb kann ich nicht antworten."
+            return render(lang, "nothing_confirmed_no_book")
+        return render(lang, "book_not_loaded")
     state = build_service.build_service.read(held=held)
     if _PRINT.search(words) and _NEXT.search(words):
-        return _next_print(state, snapshot)
+        return _next_print(lang, state, snapshot)
     if _DOCS.search(words):
-        return _documentation(state, snapshot, book_error)
+        return _documentation(lang, state, snapshot, book_error)
     if (_HEAD.search(words) and _PROJECT.search(words)) or re.search(
         r"\b(projekt|project)\b", words
     ):
-        return _head_overview(state, snapshot)
+        return _head_overview(lang, state, snapshot)
     if _MAYBE_CONFIRM.search(words):
-        return (
-            "Ich habe nichts bestätigt. Welchen Schritt meinst du?\n\n"
-            + _status_text(state)
-        )
+        return render(lang, "nothing_confirmed", status=_status_text(lang, state))
     if _misspelt_command(words):
-        return (
-            "Das habe ich nicht eindeutig verstanden, deshalb habe ich nichts "
-            f"geändert.\n\n{_progress_line(state, snapshot)}\n\n{_next_action(state)}"
+        return render(
+            lang,
+            "unclear",
+            progress=_progress_line(lang, state, snapshot),
+            action=_next_action(lang, state),
         )
-    return _answer(message, snapshot, held, bool(_PINS.search(words)))
+    return _answer(lang, message, snapshot, held, bool(_PINS.search(words)))

@@ -164,6 +164,37 @@ def lookup_chat_owner(chat_id: str, base: Optional[str] = None) -> Optional[str]
     return owner
 
 
+def lookup_builder_history(chat_id: str, base: Optional[str] = None) -> list:
+    """The builder's own texts of ``chat_id``, newest first; ``[]`` on any doubt.
+
+    Used only to pick the language of a Bob failure line (ADR D17), and only
+    after the owner is verified as Bob. Same checked local opener and base as
+    the owner lookup; a foreign base, redirect, error or bad document gives no
+    history, and the caller then falls back to German. Assistant lines are
+    dropped here.
+    """
+    if base is None:
+        base = checked_api_base()
+    base = base.rstrip("/") if isinstance(base, str) else None
+    if base is None or not is_api_url(base):
+        return []
+    url = f"{base}/voice-assistant/chat/{quote(str(chat_id), safe='')}/messages"
+    try:
+        with local_opener().open(url, timeout=3) as response:
+            rows = json.loads(response.read().decode("utf-8")).get("messages")
+        found = [
+            (row.get("timestamp") or "", row["content"])
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("isUser") is True
+            and isinstance(row.get("content"), str)
+        ]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return []
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [text for _, text in found]
+
+
 def enforce_turn_owner(
     chat_id,
     personality_id,
