@@ -149,7 +149,8 @@ class OllamaDouble:
             return "NOT OK" if self.mode == "not_ok" else "OK"
         if kind == "classify":
             # Deliberately the LAST offered id: proves the id came from the double.
-            ids = re.findall(r"^(\S+): ", self._user_text(body), re.MULTILINE)
+            # Only listing lines ("id: section - excerpt"), not "Entries:" or "Question:".
+            ids = re.findall(r"^(\S+): [^\n]* - ", self._user_text(body), re.MULTILINE)
             return ids[-1] if ids else "NONE"
         return "NONE"
 
