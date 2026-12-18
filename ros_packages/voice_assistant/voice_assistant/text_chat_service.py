@@ -79,8 +79,11 @@ class TextChatServiceNode(Node):
         accept_wait_s: float = ACCEPT_WAIT_S,
         turn_watchdog_s: float = TURN_WATCHDOG_S,
         timer_factory: Callable[..., Any] = threading.Timer,
+        context: Any = None,
     ):
-        super().__init__("text_chat_service")
+        # ``context`` is None in production (the default context); the graph
+        # test passes its own so several participants can live in one process.
+        super().__init__("text_chat_service", context=context)
         self._server_wait_s = server_wait_s
         self._accept_wait_s = accept_wait_s
         self._turn_watchdog_s = turn_watchdog_s
@@ -94,7 +97,7 @@ class TextChatServiceNode(Node):
         # (``main``); any number of blocked sends, even with one service
         # worker, cannot starve the acknowledgement.
         group = ReentrantCallbackGroup()
-        self.client_node = Node("text_chat_service_client")
+        self.client_node = Node("text_chat_service_client", context=context)
         self.chat_client: ActionClient = ActionClient(
             self.client_node, Chat, "chat"
         )

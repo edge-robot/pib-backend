@@ -46,6 +46,19 @@ does not free it. If the result cannot be observed, the send answers
 ```bash
 python -m pytest -c tests/pytest.ini --rootdir=. tests/unit/test_text_chat_service.py
 ```
-The action transport is a loopback to the real `ChatNode._execute_chat_turn`
-(rclpy is stubbed as in the other node tests). A live DDS run needs the built
-`datatypes` package and is the deployment proof of task-12.
+The unit file is a loopback to the real `ChatNode._execute_chat_turn` (rclpy is
+stubbed as in the other node tests).
+
+Real graph proof (`tests/graph`, skipped without rclpy and `datatypes`). It runs
+offline in the approved test image `bob-test-ros` (built datatypes, rclpy,
+Fast DDS), with the sources mounted over the image's `voice_assistant`:
+
+```bash
+docker run --rm --network none -v "$PWD":/src:ro \
+  -e PYTHONPATH=/src/ros_packages/voice_assistant:$PYTHONPATH \
+  bob-test-ros:<tag> bash -c 'cd /tmp && python3 -m pytest -p no:cacheprovider -c /dev/null --rootdir=/tmp /src/tests/graph -v'
+```
+It starts a scripted `chat` action server as its own process, the service node
+(wired like `main`) and a caller on a separate rclpy context, and drives real
+services, goals, acks, results and cancels over DDS. The scripted server is not
+the real chat node; D14 behaviour is proven by the unit file.
