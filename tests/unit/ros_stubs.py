@@ -42,6 +42,7 @@ def install_ros_stubs():
 
     action_mod = ensure("rclpy.action")
     action_mod.ActionServer = MagicMock()
+    action_mod.ActionClient = MagicMock()
     action_mod.CancelResponse = MagicMock()
     action_mod.CancelResponse.ACCEPT = 1
 
@@ -196,6 +197,29 @@ def install_ros_stubs():
                 self.message_id = ""
                 self.content = ""
 
+    class _SendChatMessage:
+        class Request:
+            def __init__(self):
+                self.chat_id = ""
+                self.content = ""
+
+        class Response:
+            def __init__(self):
+                self.successful = False
+                self.turn_id = ""
+                self.status_reason = ""
+
+    class _GetChatIsListening:
+        class Request:
+            def __init__(self):
+                self.chat_id = ""
+
+        class Response:
+            def __init__(self):
+                self.listening = True
+
+    srv.SendChatMessage = _SendChatMessage
+    srv.GetChatIsListening = _GetChatIsListening
     srv.GetCameraImage = _GetCameraImage
     srv.VisionPrompt = _VisionPrompt
     srv.CreateOrUpdateChatMessage = _CreateOrUpdateChatMessage
