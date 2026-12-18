@@ -224,8 +224,14 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
         )
 
         # Camera image service client (optional context if model supports images)
-        self.get_camera_image_client = self.create_client(
-            GetCameraImage, "get_camera_image"
+        # Review-001 finding 2: Bob's opt-in text path (PIB_CHAT_TEXT_ONLY=1, set
+        # only by bob_text_chat.launch.py) must not touch camera or head topics.
+        # Default (unset) is unchanged for Eva.
+        self._text_only = os.environ.get("PIB_CHAT_TEXT_ONLY") == "1"
+        self.get_camera_image_client = (
+            None
+            if self._text_only
+            else self.create_client(GetCameraImage, "get_camera_image")
         )
 
         # Subscription for public API token (hot-swapped at runtime)
@@ -265,11 +271,15 @@ class ChatNode(ChatTurnTraceMixin, ChatHermesMixin, Node):
         self._preflight_hermes_binary()
         self._ensure_hermes_daemon()
         schedule_memory_consolidation(self)
-        from voice_assistant.attention import bind_attention
-
         # Head turn and per-person preface. Sensors are optional: a missing
-        # camera message must not stop the node from answering.
-        self._attention = bind_attention(self)
+        # camera message must not stop the node from answering. Text-only
+        # leaves no attention (``_attention_plan`` then returns the empty plan).
+        if self._text_only:
+            self._attention = None
+        else:
+            from voice_assistant.attention import bind_attention
+
+            self._attention = bind_attention(self)
         self._reset_turn_meta()
         self._install_turn_trace_emitter()
 
